@@ -29,6 +29,7 @@ static struct {
 	float focus[3];
 	int has_focus;
 	int fresh; /* reset for this zone change already */
+	int place_focus; /* has_focus at the last reset */
 	struct grass_vtx *sway;
 	uint32_t sway_cap;
 	uint64_t t0;
@@ -52,10 +53,14 @@ static void grass_drop(struct grass_cell *c, void *ctx)
 	c->gpu[0] = c->gpu[1] = NULL;
 }
 
-/* A zone change: nothing kept from the zone before. */
+/*
+ * A zone change: nothing kept from the zone before. The player coming or
+ * going is one too. The lobby draws a zone with no player, and signing in
+ * goes from it straight to the player's zone.
+ */
 static void grass_new_place(void)
 {
-	if (g_sunv.idle < 30 && g_grass.has_focus) {
+	if (g_sunv.idle < 30 && g_grass.has_focus == g_grass.place_focus) {
 		g_grass.fresh = 0;
 		return;
 	}
@@ -63,6 +68,10 @@ static void grass_new_place(void)
 		return;
 	grass_reset(&g_grass.g, grass_drop, NULL);
 	g_grass.fresh = 1;
+	g_grass.place_focus = g_grass.has_focus;
+	if (getenv("FFXI_GRASS_LOG"))
+		rt_log("[recomp] grass: new place (%s)\n",
+		       g_grass.has_focus ? "player" : "no player");
 }
 
 /*
