@@ -330,12 +330,13 @@ static VkSurfaceKHR g_surface;
 static VkSwapchainKHR g_swap;
 static VkFormat g_swap_format;
 static VkExtent2D g_swap_extent;
+static int g_swap_win_w, g_swap_win_h;
 static uint32_t g_swap_count;
 static VkImage *g_swap_images;
 static VkImageView *g_swap_views;
 static VkSemaphore
 	*g_swap_done; /* per image: its rendering finished, for the present */
-static int g_vsync, g_swap_stale;
+static int g_vsync, g_swap_stale, g_surface_lost;
 static VkPipeline g_present_pipe, g_present_cas_pipe, g_overlay_pipe;
 static VkFormat g_present_pipe_format;
 
@@ -501,6 +502,8 @@ static int host_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
 	VmaAllocationCreateInfo ai = { 0 };
 	ai.usage = readback ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST :
 			      VMA_MEMORY_USAGE_AUTO;
+	if (!readback)
+		ai.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 	ai.flags =
 		VMA_ALLOCATION_CREATE_MAPPED_BIT |
 		(readback ?
@@ -1080,8 +1083,11 @@ static void submit_ex(int wait, VkSemaphore wait_sem, VkSemaphore signal_sem)
 		VK_CHECK(vkEndCommandBuffer(g_cb));
 		cbs[n++] = g_cb;
 	}
-	if (!n && !wait_sem && !signal_sem)
+	if (!n && !wait_sem && !signal_sem) {
+		if (wait)
+			wait_value(g_submits);
 		return;
+	}
 	uint64_t value = ++g_submits;
 	uint64_t values[2] = { value, 0 };
 	VkSemaphore sig[2] = { g_tl, signal_sem };
@@ -1333,11 +1339,22 @@ void gfx_buf_upload(GfxBuf *b, const void *data, uint32_t size)
 	if (b->used > completed()) {
 		/*
 		 * Recorded or running work still reads the old contents:
-		 * rename.
+		 * rename. Keep the existing buffer if the rename fails and wait
+		 * for the GPU before overwriting it.
 		 */
-		trash(2, (uint64_t)(uintptr_t)b->b, b->mem);
-		host_buffer((b->size + 3) & ~3u, STATIC_USAGE, 0, &b->b,
-			    &b->mem, &b->p);
+		VkBuffer nb;
+		VmaAllocation nm;
+		void *np;
+
+		if (host_buffer((b->size + 3) & ~3u, STATIC_USAGE, 0, &nb, &nm,
+				&np)) {
+			trash(2, (uint64_t)(uintptr_t)b->b, b->mem);
+			b->b = nb;
+			b->mem = nm;
+			b->p = np;
+		} else {
+			submit(1);
+		}
 	}
 	memcpy(b->p, data, size);
 }
@@ -1556,10 +1573,16 @@ void gfx_tex_destroy(GfxTex *t)
 {
 	if (!t)
 		return;
-	if (g_rt == t)
-		end_pass(), g_rt = NULL;
-	if (g_ds == t)
-		end_pass(), g_ds = NULL;
+	if (g_rt == t) {
+		end_pass();
+		g_rt = NULL;
+		g_pending_clear = 0;
+	}
+	if (g_ds == t) {
+		end_pass();
+		g_ds = NULL;
+		g_pending_clear &= ~6u;
+	}
 	if (t->use == GFX_USE_RT) {
 		if (t->rt_prev)
 			t->rt_prev->rt_next = t->rt_next;
@@ -1958,6 +1981,7 @@ void gfx_set_targets(GfxTex *color, uint32_t face, uint32_t level,
 		return;
 	if (g_dev)
 		flush_pass(); /* a clear nothing drew after still happens */
+	g_pending_clear = 0;
 	g_rt = color, g_rt_face = face, g_rt_level = level, g_ds = depth;
 	if (g_in_pass)
 		end_pass();
@@ -4309,6 +4333,7 @@ static struct {
 		prev_serial; /* frames the GI history and prev_view were kept */
 	VkSampler mipsamp;
 	uint32_t mip_in; /* fx_pass inputs read through mipsamp, a bit each */
+	VkImageView depth_view; /* scene depth view bound with g_near_samp */
 	float focus[3]; /* the player's place in the world (gfx_set_focus) */
 	int has_focus;
 	/* What the fog and rays follow, eased from frame to frame (fx_ease) */
@@ -4752,6 +4777,25 @@ static void pass_close(int ts)
  * all). Reads in[0..n) as t0.. (up to seven), and the sun maps sh[0..2) through
  * the compare sampler. load keeps what is there.
  */
+static int fx_is_nearest(VkImageView iv, VkPipeline p)
+{
+	if (p && p == g_fx.zmip_pipe)
+		return 1;
+	if (g_fx.depth_view && iv == g_fx.depth_view)
+		return 1;
+	if (g_fx.gimap && iv == g_fx.gimap->view)
+		return 1;
+	if (g_fx.smap && iv == g_fx.smap->view)
+		return 1;
+	if (g_fx.smapn && iv == g_fx.smapn->view)
+		return 1;
+	if (g_fx.sdummy && iv == g_fx.sdummy->view)
+		return 1;
+	if (g_fx.lz && iv == g_fx.lz->view)
+		return 1;
+	return 0;
+}
+
 static void fx_pass(GfxTex *target, uint32_t level, int load, VkPipeline p,
 		    const float *vp, const VkImageView *in, int n,
 		    const VkImageView *sh, const int32_t *dir)
@@ -4791,14 +4835,19 @@ static void fx_pass(GfxTex *target, uint32_t level, int load, VkPipeline p,
 	for (int i = 0; i < 9; ++i) {
 		/* 1..6 are t0..t5, 9 t6, 7 and 8 the sun maps */
 		int t = i < 6 ? i : i == 8 ? 6 : -1;
-		if (t >= 0)
+
+		if (t >= 0) {
+			VkImageView iv = t < n && in[t] ? in[t] :
+							  g_dummy2d->view;
+			VkSampler smp = fx_is_nearest(iv, p) ? g_near_samp :
+					((g_fx.mip_in >> t) & 1) ?
+							       g_fx.mipsamp :
+							       g_lin_samp;
+
 			ii[i] = (VkDescriptorImageInfo){
-				(g_fx.mip_in >> t) & 1 ? g_fx.mipsamp :
-							 g_lin_samp,
-				t < n && in[t] ? in[t] : g_dummy2d->view,
-				VK_IMAGE_LAYOUT_GENERAL
+				smp, iv, VK_IMAGE_LAYOUT_GENERAL
 			};
-		else
+		} else
 			ii[i] = (VkDescriptorImageInfo){
 				g_cmp_samp,
 				sh && sh[i - 6] ? sh[i - 6] : g_fx.sdummy->view,
@@ -9791,10 +9840,12 @@ static int rt_buffer_ex(RtBuf *b, VkDeviceSize need, VkBufferUsageFlags usage,
 	bi.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	VmaAllocationCreateInfo ai = { 0 };
 	ai.usage = VMA_MEMORY_USAGE_AUTO;
-	if (host)
+	if (host) {
+		ai.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 		ai.flags =
 			VMA_ALLOCATION_CREATE_MAPPED_BIT |
 			VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+	}
 	VmaAllocationInfo info;
 	if (vmaCreateBuffer(g_vma, &bi, &ai, &b->b, &b->m, &info) !=
 	    VK_SUCCESS) {
@@ -9827,17 +9878,23 @@ static int rt_structure_ex(VkAccelerationStructureKHR *s, RtBuf *buf,
 			   VkDeviceSize need,
 			   VkAccelerationStructureTypeKHR type, int exact)
 {
-	int grown = rt_buffer_ex(
-		buf, need,
-		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, 0,
-		exact);
-	if (grown < 0)
-		return 0;
-	if (*s && !grown)
+	int need_grow = !buf->b || buf->size < need;
+
+	if (*s && !need_grow)
 		return 1;
-	if (*s)
-		trash(3, (uint64_t)(uintptr_t)*s, VK_NULL_HANDLE),
-			*s = VK_NULL_HANDLE;
+	/*
+	 * Trash the acceleration structure before its backing buffer so FIFO
+	 * cleanup never destroys the storage while the AS still references it.
+	 */
+	if (*s) {
+		trash(3, (uint64_t)(uintptr_t)*s, VK_NULL_HANDLE);
+		*s = VK_NULL_HANDLE;
+	}
+	if (need_grow &&
+	    rt_buffer_ex(buf, need,
+			 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+			 0, exact) < 0)
+		return 0;
 	VkAccelerationStructureCreateInfoKHR ci = {
 		VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR
 	};
@@ -11276,17 +11333,23 @@ static void rt_pass(GfxTex *target, int load, VkPipeline p, const float *vp,
 	desc_write(&w[0], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &bi[0], NULL);
 	for (int i = 0; i < 9; ++i) {
 		int t = i < 6 ? i : i == 8 ? 6 : -1;
-		ii[i] = t >= 0 ?
-				(VkDescriptorImageInfo){
-					g_lin_samp,
-					t < n && in[t] ? in[t] :
-							 g_dummy2d->view,
-					VK_IMAGE_LAYOUT_GENERAL
-				} :
-				(VkDescriptorImageInfo){
-					g_cmp_samp, g_fx.sdummy->view,
-					VK_IMAGE_LAYOUT_GENERAL
-				};
+
+		if (t >= 0) {
+			VkImageView iv = t < n && in[t] ? in[t] :
+							  g_dummy2d->view;
+			VkSampler smp = fx_is_nearest(iv, VK_NULL_HANDLE) ?
+						g_near_samp :
+						g_lin_samp;
+
+			ii[i] = (VkDescriptorImageInfo){
+				smp, iv, VK_IMAGE_LAYOUT_GENERAL
+			};
+		} else {
+			ii[i] = (VkDescriptorImageInfo){
+				g_cmp_samp, g_fx.sdummy->view,
+				VK_IMAGE_LAYOUT_GENERAL
+			};
+		}
 		w[1 + i] = (VkWriteDescriptorSet){
 			VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
 		};
@@ -11430,7 +11493,7 @@ static uint32_t water_bind(VkWriteDescriptorSet *w, VkDescriptorBufferInfo *bi,
 	*bi = ring_put(&g_fx.wu, sizeof g_fx.wu);
 	ii[0] = (VkDescriptorImageInfo){ g_lin_samp, g_fx.wcol->view,
 					 VK_IMAGE_LAYOUT_GENERAL };
-	ii[1] = (VkDescriptorImageInfo){ g_lin_samp, g_fx.wdep->view,
+	ii[1] = (VkDescriptorImageInfo){ g_near_samp, g_fx.wdep->view,
 					 VK_IMAGE_LAYOUT_GENERAL };
 	for (int i = 0; i < 3; ++i) {
 		w[i] = (VkWriteDescriptorSet){
@@ -13009,6 +13072,12 @@ static VkImageView fsr_view(GfxTex *t, const uint32_t vp[6])
 	if (tw > 16384 || th > 16384)
 		return VK_NULL_HANDLE;
 	if (!g_fsr.easu || g_fsr.fmt != t->vf) {
+		if (g_fsr.easu)
+			trash(4, (uint64_t)(uintptr_t)g_fsr.easu,
+			      VK_NULL_HANDLE);
+		if (g_fsr.rcas)
+			trash(4, (uint64_t)(uintptr_t)g_fsr.rcas,
+			      VK_NULL_HANDLE);
 		g_fsr.easu = fx_pipeline("EASU", t->vf);
 		g_fsr.rcas = fx_pipeline("RCAS", t->vf);
 		g_fsr.fmt = t->vf;
@@ -13086,6 +13155,17 @@ void gfx_scene_done(GfxTex *color, const GfxScene *s)
  * occlusion and sun shadows (with the sun's maps), height fog, bloom, god rays
  * and a color grade.
  */
+static VkPipeline clay_pipeline(VkFormat fmt)
+{
+	if (g_ray.clay && g_ray.clay_fmt == fmt)
+		return g_ray.clay;
+	if (g_ray.clay)
+		trash(4, (uint64_t)(uintptr_t)g_ray.clay, VK_NULL_HANDLE);
+	g_ray.clay = rt_fx_pipeline("CLAY", fmt);
+	g_ray.clay_fmt = fmt;
+	return g_ray.clay;
+}
+
 static void scene_fx(GfxTex *color, const GfxScene *s)
 {
 	flush_pass();
@@ -13468,6 +13548,8 @@ static void scene_fx(GfxTex *color, const GfxScene *s)
 			if (g_fx.comp_pipe) {
 				/* what the passes read */
 				GfxTex *scene = whole ? ct : g_fx.src;
+
+				g_fx.depth_view = depth->view;
 				/* scene draws done before they read it */
 				g_dirty = 1;
 				if (!whole) {
@@ -13696,15 +13778,13 @@ static void scene_fx(GfxTex *color, const GfxScene *s)
 				if (whole)
 					swap_images(ct, g_fx.src);
 				if (rt && (int)g_fxs.debug == 8) {
-					if (!g_ray.clay ||
-					    g_ray.clay_fmt != ct->vf)
-						g_ray.clay = rt_fx_pipeline(
-							"CLAY", ct->vf),
-						g_ray.clay_fmt = ct->vf;
-					if (g_ray.clay)
-						rt_pass(ct, 1, g_ray.clay, vp,
+					VkPipeline clay = clay_pipeline(ct->vf);
+
+					if (clay)
+						rt_pass(ct, 1, clay, vp,
 							&depth->view, 1, NULL);
 				}
+				g_fx.depth_view = VK_NULL_HANDLE;
 				depth->used = g_serial, depth->rec = g_cb_index;
 			}
 		}
@@ -13883,23 +13963,84 @@ static void swap_destroy(void)
 	g_swap_count = 0;
 }
 
+static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
+{
+	if (v < lo)
+		v = lo;
+	if (v > hi)
+		v = hi;
+	return v;
+}
+
+static int recreate_surface(void)
+{
+	VkBool32 supported = VK_FALSE;
+
+	if (!g_window)
+		return 0;
+	swap_destroy();
+	if (g_swap) {
+		vkDestroySwapchainKHR(g_dev, g_swap, NULL);
+		g_swap = VK_NULL_HANDLE;
+	}
+	if (g_surface) {
+		vkDestroySurfaceKHR(g_inst, g_surface, NULL);
+		g_surface = VK_NULL_HANDLE;
+	}
+	if (!SDL_Vulkan_CreateSurface(g_window, g_inst, NULL, &g_surface)) {
+		g_surface_lost = 1;
+		return 0;
+	}
+	if (vkGetPhysicalDeviceSurfaceSupportKHR(g_phys, g_qfam, g_surface,
+						 &supported) != VK_SUCCESS ||
+	    !supported) {
+		vkDestroySurfaceKHR(g_inst, g_surface, NULL);
+		g_surface = VK_NULL_HANDLE;
+		g_surface_lost = 1;
+		return 0;
+	}
+	g_surface_lost = 0;
+	return 1;
+}
+
 static int swap_create(void)
 {
-	if (!g_surface)
+	if (!g_surface && !g_surface_lost)
 		return 0;
 	vkDeviceWaitIdle(g_dev);
+	if (!g_surface && !recreate_surface())
+		return 0;
 	VkSurfaceCapabilitiesKHR caps;
-	VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys, g_surface,
-							   &caps));
+	VkResult cr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+		g_phys, g_surface, &caps);
+
+	if (cr == VK_ERROR_SURFACE_LOST_KHR) {
+		if (!recreate_surface())
+			return 0;
+		cr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+			g_phys, g_surface, &caps);
+	}
+	if (cr != VK_SUCCESS)
+		return 0;
 	int pw = 0, ph = 0;
+
 	if (g_window)
 		SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
 	VkExtent2D ext = caps.currentExtent;
-	if (ext.width == 0xFFFFFFFFu)
-		ext = (VkExtent2D){ (uint32_t)(pw > 0 ? pw : 1280),
-				    (uint32_t)(ph > 0 ? ph : 720) };
+
+	if (ext.width == 0xFFFFFFFFu) {
+		if (pw <= 0 || ph <= 0)
+			return 0; /* minimized or not yet configured */
+		ext = (VkExtent2D){ (uint32_t)pw, (uint32_t)ph };
+	}
 	if (!ext.width || !ext.height)
 		return 0; /* minimized */
+	ext.width = clamp_u32(ext.width, caps.minImageExtent.width,
+			      caps.maxImageExtent.width);
+	ext.height = clamp_u32(ext.height, caps.minImageExtent.height,
+			       caps.maxImageExtent.height);
+	if (!ext.width || !ext.height)
+		return 0;
 	uint32_t nf = 0;
 	vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys, g_surface, &nf, NULL);
 	VkSurfaceFormatKHR *fs =
@@ -13964,7 +14105,10 @@ static int swap_create(void)
 		g_swap = VK_NULL_HANDLE;
 		return 0;
 	}
-	g_swap_format = sf.format, g_swap_extent = ext;
+	g_swap_format = sf.format;
+	g_swap_extent = ext;
+	g_swap_win_w = pw > 0 ? pw : (int)ext.width;
+	g_swap_win_h = ph > 0 ? ph : (int)ext.height;
 	vkGetSwapchainImagesKHR(g_dev, g_swap, &g_swap_count, NULL);
 	g_swap_images = (VkImage *)calloc(g_swap_count, sizeof(VkImage));
 	g_swap_views = (VkImageView *)calloc(g_swap_count, sizeof(VkImageView));
@@ -13987,6 +14131,15 @@ static int swap_create(void)
 		VK_CHECK(vkCreateSemaphore(g_dev, &si, NULL, &g_swap_done[i]));
 	}
 	if (g_present_pipe_format != g_swap_format) {
+		if (g_present_pipe)
+			trash(4, (uint64_t)(uintptr_t)g_present_pipe,
+			      VK_NULL_HANDLE);
+		if (g_present_cas_pipe)
+			trash(4, (uint64_t)(uintptr_t)g_present_cas_pipe,
+			      VK_NULL_HANDLE);
+		if (g_overlay_pipe)
+			trash(4, (uint64_t)(uintptr_t)g_overlay_pipe,
+			      VK_NULL_HANDLE);
 		g_present_pipe = util_pipeline("PRESENT", g_swap_format, 0);
 		g_present_cas_pipe = util_pipeline("CAS", g_swap_format, 0);
 		g_overlay_pipe = util_pipeline("OVERLAY", g_swap_format, 1);
@@ -14095,11 +14248,15 @@ static void trace_shown(void)
  * Draws the back buffer onto the window's next image. 0 when there is none to
  * draw to now.
  */
+static VkResult g_present_failed = VK_SUCCESS;
+
 static int present_to_window(GfxTex *bb)
 {
 	if (g_swap_stale || !g_swap)
 		if (!swap_create())
 			return 0;
+	/* Wait on this frame slot before reusing f->acquired. */
+	frame_begin();
 	Frame *f = &g_frames[g_frame];
 	uint32_t idx = 0;
 	uint64_t t0 = gfx_profiling || gfx_tracing ? gfx_now_ns() : 0;
@@ -14113,6 +14270,8 @@ static int present_to_window(GfxTex *bb)
 		g_swap_stale = 1;
 		return 0;
 	}
+	if (r == VK_SUBOPTIMAL_KHR)
+		g_swap_stale = 1;
 	if (r == VK_TIMEOUT || r == VK_NOT_READY) {
 		if (!g_timeouts++)
 			fprintf(stderr,
@@ -14122,6 +14281,8 @@ static int present_to_window(GfxTex *bb)
 		return 0;
 	}
 	if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+		if (r == VK_ERROR_SURFACE_LOST_KHR)
+			g_swap_stale = 1;
 		/*
 		 * A lost surface or device, out of memory, and so on. The frame
 		 * goes unshown, and often every one after it. Log it once per
@@ -14235,8 +14396,19 @@ static int present_to_window(GfxTex *bb)
 	if (g_has_timing && gfx_tracing)
 		pi.pNext = &times;
 	r = vkQueuePresentKHR(g_queue, &pi);
-	if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
+	if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
 		g_swap_stale = 1;
+	} else if (r != VK_SUCCESS) {
+		if (r != g_present_failed) {
+			fprintf(stderr,
+				"[recomp] gfx: vkQueuePresentKHR failed (VkResult %d): recreating swapchain\n",
+				(int)r);
+			g_present_failed = r;
+		}
+		g_swap_stale = 1;
+	} else if (g_present_failed != VK_SUCCESS) {
+		g_present_failed = VK_SUCCESS;
+	}
 	if (g_has_timing && gfx_tracing)
 		trace_shown();
 	return 1;
@@ -14276,13 +14448,13 @@ void gfx_present(GfxTex *bb)
 	shadow_frame_end();
 	if (g_gt_on > 0)
 		gt_mark(GT_PRESENT);
-	if (g_surface && bb && bb->use != GFX_USE_DEPTH) {
+	if ((g_surface || g_surface_lost) && bb && bb->use != GFX_USE_DEPTH) {
 		int pw = 0, ph = 0;
+
 		if (g_window)
 			SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
 		if (g_swap && pw > 0 && ph > 0 &&
-		    ((uint32_t)pw != g_swap_extent.width ||
-		     (uint32_t)ph != g_swap_extent.height))
+		    (pw != g_swap_win_w || ph != g_swap_win_h))
 			g_swap_stale = 1;
 		cmd();
 		present_to_window(bb);
