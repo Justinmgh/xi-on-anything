@@ -312,6 +312,25 @@ static void test_lighting(void)
 	readback();
 	/* 0.25 ambient + 0.5 diffuse = 0.75 */
 	CHECK(near(px(16, 16), 0xFFBFBFBFu, 2), "lighting: %08x", px(16, 16));
+	/* specular with Power == 0 and l == -V: must stay finite, not NaN */
+	gfx_clear(0, NULL, 3, 0xFF000000u, 1.0f, 0, VP);
+	float vert2[4][6] = { { -1, 1, 0.5f, 0, 0, 1 },
+			      { 1, 1, 0.5f, 0, 0, 1 },
+			      { -1, -1, 0.5f, 0, 0, 1 },
+			      { 1, -1, 0.5f, 0, 0, 1 } };
+	d.vs.specular = 1;
+	d.fs.specular_add = 1;
+	d.u.params[0] = 0.0f;
+	d.u.mat_s[0] = d.u.mat_s[1] = d.u.mat_s[2] = d.u.mat_s[3] = 1;
+	d.u.light[0].specular[0] = d.u.light[0].specular[1] =
+		d.u.light[0].specular[2] = 1;
+	d.u.light[0].dir[2] = 1;
+	d.data[0] = vert2;
+	d.size[0] = sizeof(vert2);
+	gfx_draw(&d);
+	readback();
+	CHECK(near(px(16, 16), 0xFFBFBFBFu, 2), "lighting specular edge: %08x",
+	      px(16, 16));
 }
 
 /* A point light just before the middle of a large quad: lit per pixel (light 2) its pool shows in
@@ -379,6 +398,14 @@ static void test_fog(void)
 	draw_ui(&d, v);
 	readback();
 	CHECK(near(px(16, 16), 0xFF808080u, 2), "fog: %08x", px(16, 16));
+	/* degenerate linear fog (start == end == w): finite, fully fogged */
+	gfx_clear(0, NULL, 3, 0xFF000000u, 1.0f, 0, VP);
+	d.u.params[2] = 1;
+	d.u.params[3] = 1;
+	draw_ui(&d, v);
+	readback();
+	CHECK(near(px(16, 16), 0xFFFFFFFFu, 2), "fog equal start/end: %08x",
+	      px(16, 16));
 }
 
 static void test_shaders(void)

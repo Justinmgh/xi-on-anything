@@ -1582,13 +1582,17 @@ static void flush(void)
 	int have_chars = CHARS_FRAME(&cf, vp, gvp);
 	GfxShadowFrame sf;
 	shadow_frame(&sf, mgr, f_view);
+	int lamp_sh = gfx_fx_get("scene_lamps") > 0.0f &&
+		      gfx_fx_get("scene_lamp_shadows") >= 1.0f;
 	GfxCharFrame scf;
-	if (have_chars && sf.dir[3] > 0.0f)
+
+	if (have_chars && (sf.dir[3] > 0.0f || lamp_sh))
 		CHARS_SHADOW_FRAME(
 			&scf,
 			&cf); /* all of the frame's characters cast so far */
-	sf.chars = have_chars && sf.dir[3] > 0.0f ? &scf : NULL;
-	gfx_shadow_begin(sf.dir[3] > 0.0f ? &sf : NULL);
+	sf.chars = have_chars && (sf.dir[3] > 0.0f || lamp_sh) ? &scf : NULL;
+	gfx_shadow_begin(sf.dir[3] > 0.0f || (lamp_sh && sf.chars) ? &sf :
+								     NULL);
 	gi_frame(mgr, g_npicks ? &g_inst[0] : NULL);
 	lamps_frame(mgr);
 	veil_frame(mgr, total > 0);

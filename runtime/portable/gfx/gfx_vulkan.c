@@ -1539,8 +1539,8 @@ static void glows_redrawn(const GfxTex *t);
 static void hdr_forget(const GfxTex *t);
 
 /*
- * Lets go of what the effects keep of t (caches, history), when t goes or its
- * image changes.
+ * Lets go of what the effects keep of t (caches, history), when t is
+ * destroyed.
  */
 static void tex_forget(const GfxTex *t)
 {
@@ -7002,7 +7002,7 @@ static const char CHARS_GLSL[] =
 	"#if W_LAMPS\n"
 	"  {\n"
 	"    vec3 ld = vec3(0.0), la = vec3(0.0);\n"
-	"    lamp_light(gl_FragCoord.xy, i_wp, normalize(i_wn), ld, la, W_SHADOW != 0 ? i_wp + D.lag.xyz : i_wp, false);\n"
+	"    lamp_light(gl_FragCoord.xy, i_wp, normalize(i_wn), ld, la, i_wp + D.lag.xyz, false);\n"
 	"    lmp = i_lmd * ld + i_lma * la;\n"
 	"    col += lmp;\n"
 	"  }\n"
@@ -7465,7 +7465,7 @@ static struct {
 	 * read by the next frame. Each keeps its lamp's place to find it again.
 	 */
 	GfxTex *lsm, *dummy;
-	uint32_t lsize, nsh;
+	uint32_t lsize, nsh, lsm_dirty;
 	float shpos[4][4]; /* the shadowed lamps' places (w: range) */
 	float shm[24][16]; /* their faces' matrices */
 	uint64_t sh_serial; /* the frame they were drawn */
@@ -7583,7 +7583,8 @@ static struct {
 		chars; /* depth alone, alpha tested; the characters' */
 	int tried;
 	float freach; /* the fitted layer's reach from the camera */
-	uint64_t cframe; /* the frame of the last batch */
+	uint64_t cframe; /* the frame of the last sun-shadow batch */
+	uint64_t lframe; /* the frame of the last lamp-only char batch */
 	uint32_t cdone; /* frame's characters, and those taken so far */
 	float near_lo[2],
 		near_hi[2]; /* the frame's near characters in cascade 0's map */
@@ -7743,7 +7744,7 @@ static VkPipeline cast_pipeline(int chars, int atest)
 			     sizeof WORLD_DYNAMIC / sizeof WORLD_DYNAMIC[0], 2);
 }
 
-static int shadow_init(uint32_t size)
+static int shadow_pipes_init(void)
 {
 	if (!world_init())
 		return 0;
@@ -7756,7 +7757,12 @@ static int shadow_init(uint32_t size)
 			fprintf(stderr,
 				"[recomp] gfx: no depth clamp: the scene renderer's casters nearer the light than a cascade are flattened onto it\n");
 	}
-	if (!g_shd.zone[0] || !g_shd.zone[1] || !g_shd.chars)
+	return g_shd.zone[0] && g_shd.zone[1] && g_shd.chars;
+}
+
+static int shadow_init(uint32_t size)
+{
+	if (!shadow_pipes_init())
 		return 0;
 	uint32_t fsz = (uint32_t)g_fxs.scene_shadow_fit_size;
 	fsz = fsz < 256 ? 256 : fsz > 4096 ? 4096 : fsz;
@@ -7774,7 +7780,10 @@ static int shadow_init(uint32_t size)
 				       GFX_SHADOW_CASCADES);
 		g_shd.cmt = tex_array(VK_FORMAT_D16_UNORM, fsz, 1);
 		g_shd.size = size, g_shd.fsize = fsz;
-		g_shd.cframe = 0, g_shd.lag.serial = 0, g_shd.lserial = 0;
+		g_shd.cframe = 0;
+		g_shd.lframe = 0;
+		g_shd.lag.serial = 0;
+		g_shd.lserial = 0;
 	}
 	return g_shd.zmap && g_shd.cmap && g_shd.cmt;
 }
@@ -8044,6 +8053,18 @@ static int shadow_fit(const float *M, const float lo[2], const float hi[2],
 	return 1;
 }
 
+static void shadow_frame_reset(void)
+{
+	g_shd.near_lo[0] = g_shd.near_lo[1] = 1e30f;
+	g_shd.near_hi[0] = g_shd.near_hi[1] = -1e30f;
+	for (int i = 0; i < GFX_SHADOW_CASCADES; ++i) {
+		g_shd.cbox[i][0] = g_shd.cbox[i][1] = 1e30f;
+		g_shd.cbox[i][2] = g_shd.cbox[i][3] = -1e30f;
+	}
+	g_shd.cdone = 0;
+	g_shd.nitems = 0;
+}
+
 /*
  * Draws the characters' layers at frame end, after all its draws, from all of
  * the frame's characters: the first cascades (half size) and a fitted one round
@@ -8053,60 +8074,102 @@ static int shadow_fit(const float *M, const float lo[2], const float hi[2],
  */
 static void shadow_frame_end(void)
 {
-	if (g_shd.lserial != g_serial || !g_shd.cmap || !g_shd.lnch)
+	int has_sun_chars = g_shd.lserial == g_serial && g_shd.cmap &&
+			    g_shd.lnch;
+	int want_lamps = g_fxs.scene_lamps > 0.0f &&
+			 g_fxs.scene_lamp_shadows >= 1.0f &&
+			 g_lamps.set == g_serial &&
+			 g_lamps.binned == g_serial && g_lamps.n;
+	int has_lamp_chars = g_shd.lserial == g_serial && g_shd.nitems &&
+			     g_shd.lc.nbones && g_shd.chars;
+	int has_lamp_zone = want_lamps && g_fxs.scene_lamp_zone > 0.0f &&
+			    g_lamps.zc_serial == g_serial && g_lamps.nzi;
+	int has_lamps = want_lamps && (has_lamp_chars || has_lamp_zone) &&
+			shadow_pipes_init();
+	if (!has_sun_chars && !has_lamps) {
+		if (g_shd.lserial == g_serial)
+			g_shd.lserial = 0, g_shd.nitems = 0;
 		return;
+	}
 	const GfxShadowFrame *f = &g_shd.lf;
-	uint32_t n = g_shd.lnch < 2 ? g_shd.lnch : 2;
-	float reach[2];
-	for (uint32_t i = 0; i < n; ++i) {
-		const float *C = f->c[i].lmat;
-		memcpy(g_shd.lag.cm[i], C, 64);
-		reach[i] = f->c[i].radius;
-		float mi = 2.5f * sqrtf(C[0] * C[0] + C[4] * C[4] +
-					C[8] * C[8]); /* two and a half units */
-		g_shd.lag.cbox[i][0] = g_shd.cbox[i][0] - mi,
-		g_shd.lag.cbox[i][1] = g_shd.cbox[i][1] - mi;
-		g_shd.lag.cbox[i][2] = g_shd.cbox[i][2] + mi,
-		g_shd.lag.cbox[i][3] = g_shd.cbox[i][3] + mi;
+	uint32_t n = 0;
+	float reach[2] = { 0 };
+
+	if (has_sun_chars) {
+		n = g_shd.lnch < 2 ? g_shd.lnch : 2;
+		for (uint32_t i = 0; i < n; ++i) {
+			const float *C = f->c[i].lmat;
+			float mi = 2.5f * sqrtf(C[0] * C[0] + C[4] * C[4] +
+						C[8] * C[8]);
+
+			memcpy(g_shd.lag.cm[i], C, 64);
+			reach[i] = f->c[i].radius;
+			g_shd.lag.cbox[i][0] = g_shd.cbox[i][0] - mi;
+			g_shd.lag.cbox[i][1] = g_shd.cbox[i][1] - mi;
+			g_shd.lag.cbox[i][2] = g_shd.cbox[i][2] + mi;
+			g_shd.lag.cbox[i][3] = g_shd.cbox[i][3] + mi;
+		}
+		g_shd.lag.n = n;
+		g_shd.lag.ttx = 0.0f;
+		if (g_fxs.scene_shadow_fit > 0.0f)
+			shadow_fit(f->c[0].lmat, g_shd.near_lo, g_shd.near_hi,
+				   &g_shd.lag.chs, g_shd.lag.tm,
+				   &g_shd.lag.ttx);
+	} else {
+		g_shd.lag.n = 0;
+		g_shd.lag.ttx = 0.0f;
 	}
-	g_shd.lag.n = n, g_shd.lag.ttx = 0.0f;
-	if (g_fxs.scene_shadow_fit > 0.0f)
-		shadow_fit(f->c[0].lmat, g_shd.near_lo, g_shd.near_hi,
-			   &g_shd.lag.chs, g_shd.lag.tm, &g_shd.lag.ttx);
-	/* Where each part is, for the next frame's lookups */
-	uint32_t cap = 64;
-	while (cap < 2 * g_shd.nitems)
-		cap *= 2;
-	if (cap > g_shd.lag.cap) {
-		free(g_shd.lag.key), free(g_shd.lag.at);
-		g_shd.lag.key =
-			(uintptr_t *)malloc(cap * sizeof *g_shd.lag.key),
-		g_shd.lag.at = (float (*)[3])malloc(cap * sizeof *g_shd.lag.at);
-		g_shd.lag.cap = cap;
-	}
-	memset(g_shd.lag.key, 0, g_shd.lag.cap * sizeof *g_shd.lag.key);
-	for (uint32_t i = 0; i < g_shd.nitems; ++i) {
-		uintptr_t k = g_shd.items[i].key;
-		uint32_t h = char_hash(k) & (g_shd.lag.cap - 1);
-		while (g_shd.lag.key[h] && g_shd.lag.key[h] != k)
-			h = (h + 1) & (g_shd.lag.cap - 1);
-		g_shd.lag.key[h] = k,
-		memcpy(g_shd.lag.at[h], g_shd.items[i].at, 12);
+	int have_chars = has_sun_chars || (has_lamps && has_lamp_chars);
+
+	if (have_chars) {
+		/* Where each part is, for the next frame's lookups */
+		uint32_t cap = 64;
+
+		while (cap < 2 * g_shd.nitems)
+			cap *= 2;
+		if (cap > g_shd.lag.cap) {
+			free(g_shd.lag.key);
+			free(g_shd.lag.at);
+			g_shd.lag.key = (uintptr_t *)malloc(
+				cap * sizeof(*g_shd.lag.key));
+			g_shd.lag.at = (float (*)[3])malloc(
+				cap * sizeof(*g_shd.lag.at));
+			g_shd.lag.cap = cap;
+		}
+		memset(g_shd.lag.key, 0,
+		       g_shd.lag.cap * sizeof(*g_shd.lag.key));
+		for (uint32_t i = 0; i < g_shd.nitems; ++i) {
+			uintptr_t k = g_shd.items[i].key;
+			uint32_t h = char_hash(k) & (g_shd.lag.cap - 1);
+
+			while (g_shd.lag.key[h] && g_shd.lag.key[h] != k)
+				h = (h + 1) & (g_shd.lag.cap - 1);
+			g_shd.lag.key[h] = k;
+			memcpy(g_shd.lag.at[h], g_shd.items[i].at, 12);
+		}
+		g_shd.lag.serial = g_serial;
 	}
 	cmd();
-	const GfxCharFrame *cf = &g_shd.lc;
-	VkDescriptorBufferInfo pal =
-		ring_put(cf->palette, (size_t)cf->nbones * 64);
-	VkDescriptorBufferInfo st =
-		ring_put(cf->state, (size_t)cf->nstate * sizeof(GfxCharState));
-	shadow_chars_pass(cf, pal, st, f->cam, g_shd.cmap,
-			  (const float (*)[16])g_shd.lag.cm, n, reach);
-	if (g_shd.lag.ttx > 0.0f)
-		shadow_chars_pass(cf, pal, st, f->cam, g_shd.cmt,
-				  (const float (*)[16])g_shd.lag.tm, 1, NULL);
-	lamp_shadows_draw(cf, pal, st);
-	lamp_zone_cubes();
-	g_shd.lag.serial = g_serial;
+	const GfxCharFrame *cf = have_chars ? &g_shd.lc : NULL;
+	VkDescriptorBufferInfo pal = { 0 }, st = { 0 };
+
+	if (have_chars) {
+		pal = ring_put(cf->palette, (size_t)cf->nbones * 64);
+		st = ring_put(cf->state,
+			      (size_t)cf->nstate * sizeof(GfxCharState));
+	}
+	if (has_sun_chars) {
+		shadow_chars_pass(cf, pal, st, f->cam, g_shd.cmap,
+				  (const float (*)[16])g_shd.lag.cm, n, reach);
+		if (g_shd.lag.ttx > 0.0f)
+			shadow_chars_pass(cf, pal, st, f->cam, g_shd.cmt,
+					  (const float (*)[16])g_shd.lag.tm, 1,
+					  NULL);
+	}
+	if (has_lamps) {
+		lamp_shadows_draw(has_lamp_chars ? cf : NULL, pal, st);
+		lamp_zone_cubes();
+	}
 	g_shd.lserial = 0;
 	g_shd.nitems =
 		0; /* (the handles were the frame's: the next takes its own) */
@@ -8115,8 +8178,25 @@ static void shadow_frame_end(void)
 void gfx_shadow_begin(const GfxShadowFrame *f)
 {
 	g_shd.on = 0;
-	if (!g_dev || !f || f->dir[3] <= 0.0f || !f->size || !f->ncascades)
+	if (!g_dev || !f)
 		return;
+	if (f->dir[3] <= 0.0f || !f->size || !f->ncascades) {
+		if (g_shd.cframe != g_serial && f->chars && f->chars->nitem &&
+		    f->chars->nbones && g_fxs.scene_lamps > 0.0f &&
+		    g_fxs.scene_lamp_shadows >= 1.0f && shadow_pipes_init()) {
+			int first = g_shd.lframe != g_serial;
+
+			if (first || f->chars->nitem < g_shd.cdone)
+				shadow_frame_reset();
+			g_shd.lframe = g_serial;
+			shadow_items_add(f->chars, g_shd.cdone);
+			g_shd.cdone = f->chars->nitem;
+			g_shd.lc = *f->chars;
+			g_shd.lnch = 0;
+			g_shd.lserial = g_serial;
+		}
+		return;
+	}
 	uint64_t t0 = gfx_profiling ? gfx_now_ns() : 0;
 	if (!shadow_init(f->size))
 		return;
@@ -8145,15 +8225,9 @@ void gfx_shadow_begin(const GfxShadowFrame *f)
 	 * then (char_lag). Here each batch's new characters are taken.
 	 */
 	int first = g_shd.cframe != g_serial;
-	if (first || (f->chars && f->chars->nitem < g_shd.cdone)) {
-		g_shd.near_lo[0] = g_shd.near_lo[1] = 1e30f,
-		g_shd.near_hi[0] = g_shd.near_hi[1] = -1e30f;
-		for (int i = 0; i < GFX_SHADOW_CASCADES; ++i)
-			g_shd.cbox[i][0] = g_shd.cbox[i][1] = 1e30f,
-			g_shd.cbox[i][2] = g_shd.cbox[i][3] = -1e30f;
-		g_shd.cdone = 0;
-		g_shd.nitems = 0;
-	}
+
+	if (first || (f->chars && f->chars->nitem < g_shd.cdone))
+		shadow_frame_reset();
 	g_shd.cframe = g_serial;
 	g_shd.freach = fminf(f->c[0].radius,
 			     fmaxf(g_fxs.scene_shadow_fit_reach, 0.0f));
@@ -8420,10 +8494,11 @@ static uint32_t gi_writes(VkWriteDescriptorSet *w, VkDescriptorBufferInfo bi[2],
 /*
  * --- the scene renderer's ambient occlusion (scene_ao) ---
  *
- * gfx_ao_metal.inc's, on Vulkan (see its notes). Made once a frame at half size
- * when the scene is done (gfx_scene_done, before the effects), from the depth
- * the zone and characters were drawn with:
- * - SAO_PREP: the nearest of each 2x2 as distance along the view (0 for sky).
+ * gfx_ao_metal.inc's, on Vulkan (see its notes). Made once a frame at half or
+ * quarter size (scene_ao_res) when the scene is done (gfx_scene_done, before
+ * the effects), from the depth the zone and characters were drawn with:
+ * - SAO_PREP: the nearest depth in each cell (up to 4x4) as view distance
+ *   (0 for sky).
  * - SAO_GTAO: ground-truth occlusion.
  * - SAO_RESOLVE: a 3x3 blur that keeps to its own depth, blended over frames
  *   with the last result reprojected. The result keeps its distance and count
@@ -8491,13 +8566,15 @@ static const char SAO_GLSL[] =
 	"  ivec2 p = ivec2(gl_FragCoord.xy);\n"
 	"#if defined(SAO_PREP)\n" /* t0: the depth */
 	"  ivec2 b = ivec2(U.vp.xy + floor(vec2(p) * U.vp.zw * U.hs.zw)), hi = textureSize(t0, 0) - 1;\n"
+	"  ivec2 n = ivec2(clamp(ceil(U.vp.zw * U.hs.zw), 1.0, 4.0));\n"
 	"  float z = 1e30;\n"
-	"  for (int k = 0; k < 4; ++k) {\n"
-	"    float d = texelFetch(t0, min(b + ivec2(k & 1, k >> 1), hi), 0).x;\n"
-	"    if (d >= U.pz.w) continue;\n" /* the sky, or nothing drawn */
-	"    float vz = U.pz.y / (d * U.pz.z - U.pz.x);\n"
-	"    z = min(z, vz * U.pz.z);\n"
-	"  }\n"
+	"  for (int ky = 0; ky < n.y; ++ky)\n"
+	"    for (int kx = 0; kx < n.x; ++kx) {\n"
+	"      float d = texelFetch(t0, min(b + ivec2(kx, ky), hi), 0).x;\n"
+	"      if (d >= U.pz.w) continue;\n" /* the sky, or nothing drawn */
+	"      float vz = U.pz.y / (d * U.pz.z - U.pz.x);\n"
+	"      z = min(z, vz * U.pz.z);\n"
+	"    }\n"
 	"  oc = vec4(z < 1e29 && z > 0.0 ? z : 0.0);\n"
 	"#elif defined(SAO_GTAO)\n" /* t0: the half-size distances */
 	"  float z = hz(p);\n"
@@ -8815,12 +8892,14 @@ static void ao_make(GfxTex *color)
 		return;
 	flush_pass();
 	/*
-	 * Half the viewport across, and as many down as keep the texels square
-	 * on screen. The scene's target can be a square stretched to the
-	 * window, and its projection gives the window's shape.
+	 * Half (or a quarter, scene_ao_res) the viewport across, and as many
+	 * down as keep the texels square on screen. The scene's target can be a
+	 * square stretched to the window, and its projection gives the window's
+	 * shape.
 	 */
 	const float *P = g_sao.proj;
-	uint32_t hw = (g_sao.vp[2] + 1) / 2;
+	uint32_t div = g_fxs.scene_ao_res >= 3.0f ? 4 : 2;
+	uint32_t hw = (g_sao.vp[2] + div - 1) / div;
 	float sq = P[5] != 0.0f ? fabsf(P[0] / P[5]) : 1.0f;
 	uint32_t hh = (uint32_t)((float)hw * sq + 0.5f);
 	if (hh > g_sao.vp[3])
@@ -9196,8 +9275,12 @@ static void lamp_shadows_draw(const GfxCharFrame *cf,
 	g_lamps.nsh = 0;
 	int want = (int)g_fxs.scene_lamp_shadows;
 	want = want < 0 ? 0 : want > 4 ? 4 : want;
+	int has_chars = cf && cf->nbones && g_shd.nitems && g_shd.chars;
+	int has_zone = g_fxs.scene_lamp_zone > 0.0f &&
+		       g_lamps.zc_serial == g_serial && g_lamps.nzi;
 	if (g_fxs.scene_lamps <= 0.0f || !want || g_lamps.set != g_serial ||
-	    !g_lamps.n || !g_shd.nitems || !g_shd.chars || !cf->nbones)
+	    g_lamps.binned != g_serial || !g_lamps.n ||
+	    (!has_chars && !has_zone))
 		return;
 	uint32_t size = (uint32_t)g_fxs.scene_lamp_shadow_size;
 	size = size < 64 ? 64 : size > 1024 ? 1024 : size;
@@ -9206,14 +9289,13 @@ static void lamp_shadows_draw(const GfxCharFrame *cf,
 		gfx_tex_destroy(g_lamps.lsm);
 		g_lamps.lsm = tex_array(VK_FORMAT_D16_UNORM, size, 24);
 		g_lamps.lsize = size;
+		g_lamps.lsm_dirty = 0;
 		if (!g_lamps.lsm)
 			return;
 	}
 	/*
-	 * The nearest lamps to the camera with a character in reach. Lamps are
-	 * tried by distance (first of equals first) against the characters'
-	 * places until enough have one. A character's parts, one after another,
-	 * share a place.
+	 * Nearest lamps to the camera: lamps with a character in reach first,
+	 * then remaining nearest lamps when zone lamp shadows are active.
 	 */
 	float dist[256];
 	uint32_t order[256];
@@ -9228,21 +9310,41 @@ static void lamp_shadows_draw(const GfxCharFrame *cf,
 		order[j] = i;
 	}
 	int pick[4] = { -1, -1, -1, -1 };
-	for (uint32_t o = 0, np = 0; o < g_lamps.n && np < (uint32_t)want;
-	     ++o) {
-		const GfxWorldLight *l = &g_lamps.l[order[o]];
-		float r = l->pos[3] + 1.5f;
-		int near = 0;
-		for (uint32_t k = 0; k < g_shd.nitems && !near; ++k) {
-			const float *a = g_shd.items[k].at;
-			if (k && !memcmp(a, g_shd.items[k - 1].at, 12))
-				continue;
-			float dx = a[0] - l->pos[0], dy = a[1] - l->pos[1],
-			      dz = a[2] - l->pos[2];
-			near = dx * dx + dy * dy + dz * dz < r * r;
+	uint8_t pick_chars[4] = { 0 };
+	uint8_t picked[256] = { 0 };
+	uint32_t np = 0;
+
+	if (has_chars) {
+		for (uint32_t o = 0; o < g_lamps.n && np < (uint32_t)want;
+		     ++o) {
+			const GfxWorldLight *l = &g_lamps.l[order[o]];
+			float r = l->pos[3] + 1.5f;
+			int near = 0;
+
+			for (uint32_t k = 0; k < g_shd.nitems && !near; ++k) {
+				const float *a = g_shd.items[k].at;
+
+				if (k && !memcmp(a, g_shd.items[k - 1].at, 12))
+					continue;
+				float dx = a[0] - l->pos[0];
+				float dy = a[1] - l->pos[1];
+				float dz = a[2] - l->pos[2];
+
+				near = dx * dx + dy * dy + dz * dz < r * r;
+			}
+			if (near) {
+				pick_chars[np] = 1;
+				pick[np++] = (int)order[o];
+				picked[order[o]] = 1;
+			}
 		}
-		if (near)
-			pick[np++] = (int)order[o];
+	}
+	if (has_zone) {
+		for (uint32_t o = 0; o < g_lamps.n && np < (uint32_t)want; ++o)
+			if (!picked[order[o]]) {
+				pick[np++] = (int)order[o];
+				picked[order[o]] = 1;
+			}
 	}
 	static const float AX[6][3][3] = {
 		/* Each face: right, up, forward */
@@ -9282,38 +9384,75 @@ static void lamp_shadows_draw(const GfxCharFrame *cf,
 	if (!ns)
 		return;
 	uint32_t drawn = 0;
-	for (uint32_t layer = 0; layer < 6 * ns; ++layer) {
-		const float *Lp = g_lamps.shpos[layer / 6];
-		const float *R = AX[layer % 6][0], *U = AX[layer % 6][1],
-			    *F = AX[layer % 6][2];
-		float r = Lp[3] + 1.5f;
-		int ts = shadow_pass_begin(g_lamps.lsm, layer, GFX_PASS_LAMPS,
-					   layer > 0);
-		vkCmdSetDepthBias(g_cb, 2.0f, 0.0f, 2.0f);
-		Cast c;
-		cast_begin(&c, g_lamps.shm[layer], cf->alpha_ref, pal, st,
-			   g_shd.chars);
-		for (uint32_t i = 0; i < g_shd.nitems; ++i) {
-			const ShItem *it = &g_shd.items[i];
-			float d[3] = { it->at[0] - Lp[0], it->at[1] - Lp[1],
-				       it->at[2] - Lp[2] };
-			if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > r * r)
-				continue;
-			/*
-			 * Within the face's quarter of the cube: three units
-			 * round the part's place (a large character's reach),
-			 * inside each of its four sides
-			 */
-			float f = F[0] * d[0] + F[1] * d[1] + F[2] * d[2] +
-				  3.0f * 1.41421356f;
-			if (fabsf(R[0] * d[0] + R[1] * d[1] + R[2] * d[2]) >
-				    f ||
-			    fabsf(U[0] * d[0] + U[1] * d[1] + U[2] * d[2]) > f)
-				continue;
-			cast_char(&c, it);
+	int drew_pass = 0;
+
+	for (uint32_t s = 0; s < ns; ++s) {
+		if (!pick_chars[s]) {
+			if (g_lamps.lsm_dirty & (1u << s)) {
+				VkClearDepthStencilValue z = { 1.0f, 0 };
+				VkImageSubresourceRange sr = {
+					VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 6 * s,
+					6
+				};
+
+				end_pass();
+				gpu_sync();
+				vkCmdClearDepthStencilImage(
+					g_cb, g_lamps.lsm->img,
+					VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
+				g_dirty = 1;
+				g_lamps.lsm->used = g_serial;
+				g_lamps.lsm->rec = g_cb_index;
+				g_lamps.lsm_dirty &= ~(1u << s);
+				drew_pass = 0;
+			}
+			continue;
 		}
-		pass_close(ts);
-		drawn += c.drawn;
+		const float *Lp = g_lamps.shpos[s];
+		float r = Lp[3] + 1.5f;
+
+		for (uint32_t fc = 0; fc < 6; ++fc) {
+			uint32_t layer = 6 * s + fc;
+			const float *R = AX[fc][0];
+			const float *U = AX[fc][1];
+			const float *F = AX[fc][2];
+			int ts = shadow_pass_begin(g_lamps.lsm, layer,
+						   GFX_PASS_LAMPS, drew_pass);
+			Cast c;
+
+			drew_pass = 1;
+			vkCmdSetDepthBias(g_cb, 2.0f, 0.0f, 2.0f);
+			cast_begin(&c, g_lamps.shm[layer], cf->alpha_ref, pal,
+				   st, g_shd.chars);
+			for (uint32_t i = 0; i < g_shd.nitems; ++i) {
+				const ShItem *it = &g_shd.items[i];
+				float d[3] = { it->at[0] - Lp[0],
+					       it->at[1] - Lp[1],
+					       it->at[2] - Lp[2] };
+
+				if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] >
+				    r * r)
+					continue;
+				/*
+				 * Within the face's quarter of the cube: three
+				 * units round the part's place (a large
+				 * character's reach), inside each of its four
+				 * sides
+				 */
+				float f = F[0] * d[0] + F[1] * d[1] +
+					  F[2] * d[2] + 3.0f * 1.41421356f;
+
+				if (fabsf(R[0] * d[0] + R[1] * d[1] +
+					  R[2] * d[2]) > f ||
+				    fabsf(U[0] * d[0] + U[1] * d[1] +
+					  U[2] * d[2]) > f)
+					continue;
+				cast_char(&c, it);
+			}
+			drawn += c.drawn;
+			pass_close(ts);
+		}
+		g_lamps.lsm_dirty |= 1u << s;
 	}
 	g_lamps.nsh = ns, g_lamps.sh_serial = g_serial;
 }
@@ -9701,7 +9840,7 @@ int gfx_chars_draw(const GfxCharFrame *f)
 		   NULL, &ii);
 	WorldFx x;
 	uint32_t nw = 5 + world_fx(&x, NULL, depth, &w[5]);
-	int shadow = (x.wk & WK_SHADOW) != 0;
+	int shadow = (x.wk & WK_SHADOW) != 0, lamps = (x.wk & WK_LAMPS) != 0;
 	VkPipeline p = world_pipeline(1, x.wk, 0, depth);
 	if (!p || !set_viewport(f->vp))
 		goto done;
@@ -9746,7 +9885,7 @@ int gfx_chars_draw(const GfxCharFrame *f)
 		       nw, w);
 		pc.palette = it->palette, pc.state = it->state,
 		pc.mirror = it->mirror;
-		if (shadow)
+		if (shadow || lamps)
 			char_lag(f, it, pc.lag);
 		vkCmdPushConstants(cb, g_world.layout,
 				   VK_SHADER_STAGE_VERTEX_BIT |
@@ -12357,6 +12496,9 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 	uint32_t lw = (uint32_t)(vw / div), lh = (uint32_t)(vh / div);
 	lw = lw ? lw : 1, lh = lh ? lh : 1;
 	const VkFormat F16 = VK_FORMAT_R16G16B16A16_SFLOAT;
+	int fresh = !g_post.shist[0] || !g_post.shist[1] ||
+		    g_post.shist[0]->w != lw || g_post.shist[0]->h != lh ||
+		    g_post.shist[1]->w != lw || g_post.shist[1]->h != lh;
 	if (!fx_tex(&g_post.sh, F16, lw, lh, GFX_USE_RT, 1) ||
 	    !fx_tex(&g_post.sht, VK_FORMAT_R16_SFLOAT, lw, lh, GFX_USE_RT, 1) ||
 	    !fx_tex(&g_post.shist[0], F16, lw, lh, GFX_USE_RT, 1) ||
@@ -12457,7 +12599,8 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 	float jx = u.cam[0] - g_post.sh_pcam[0],
 	      jy = u.cam[1] - g_post.sh_pcam[1],
 	      jz = u.cam[2] - g_post.sh_pcam[2];
-	int have = g_post.sh_serial && g_post.sh_serial + 1 == g_serial &&
+	int have = !fresh && g_post.sh_serial &&
+		   g_post.sh_serial + 1 == g_serial &&
 		   jx * jx + jy * jy + jz * jz < 25.0f && !cam_cut();
 	memcpy(u.pvp, g_post.sh_pvp, 64), memcpy(u.pcam, g_post.sh_pcam, 12);
 	u.hist[0] = have && g_fxs.shafts_debug >= 0.0f ? 1.0f : 0.0f,
@@ -12499,11 +12642,10 @@ static int post_glow(GfxTex *color)
 	int stencil = 0;
 	uint32_t n = 0;
 	for (uint32_t i = 0; i < g_nglows; ++i)
-		if (g_glows[i].rt == color &&
-		    g_glows[i].fmt ==
-			    color->vf) /* not from before a format change */
-		{
-			if (!n++)
+		if (g_glows[i].rt == color && g_glows[i].fmt == color->vf &&
+		    !g_glows[i].stale) {
+			++n;
+			if (!depth && g_glows[i].depth)
 				depth = g_glows[i].depth,
 				stencil = g_glows[i].stencil;
 		}
@@ -12867,7 +13009,7 @@ static void hdr_swap(GfxTex *t, VkFormat vf)
 				t->rb[i] = VK_NULL_HANDLE, t->rbsize[i] = 0,
 				t->rb_serial[i] = 0;
 	gfx_tex_destroy(n);
-	tex_forget(t);
+	sun_cache_forget_tex(t);
 	t->scene = 0, t->used = g_serial, t->rec = g_cb_index;
 }
 
