@@ -1362,8 +1362,8 @@ static void emit_ff_fs(Sb *b, const GfxFsKey *k, const GfxVsKey *vk)
 		} else
 			snprintf(coord, sizeof coord, "in.t%d.xyz", i);
 		gfx_msl_sample(smp, sizeof smp, b, (unsigned)i, coord);
-		/* distance-field glyphs: MSL only (gfx_sdf_supported) */
-		if (s->tex >= 3 && !GLSL(b))
+		/* distance-field glyphs (gfx_sdf_supported) */
+		if (s->tex >= 3 && !WGSL(b))
 			emit_sdf_sample(b, smp, s->tex == 4);
 		else if (s->tex)
 			sb_printf(b, "  tex = %s;\n", smp);

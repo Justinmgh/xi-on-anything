@@ -7408,10 +7408,13 @@ static void world_state(GfxTex *depth)
 	vkCmdSetDepthBiasEnable(cb, VK_TRUE);
 }
 
-/* No distance-field glyphs here: texture packs' _sdf entries are not used. */
+/*
+ * 2D distance-field glyphs (GfxStage.tex 3 and 4): the fixed-function shader
+ * cuts their edges (gfx_msl.c).
+ */
 int gfx_sdf_supported(void)
 {
-	return 0;
+	return 1;
 }
 
 int gfx_world_supported(void)
