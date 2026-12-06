@@ -218,7 +218,8 @@ typedef struct Chunk {
 
 /* What a frame let go of, destroyed once the GPU is past it */
 typedef struct Trash {
-	int kind; /* 0 image, 1 view, 2 buffer, 3 acceleration structure */
+	/* 0 image, 1 view, 2 buffer, 3 AS, 4 pipeline, 5 query pool */
+	int kind;
 	uint64_t h;
 	VmaAllocation mem;
 } Trash;
@@ -560,6 +561,7 @@ enum {
 	FP_FOG, /* the modern fog: over by its alpha */
 	FP_GLOW, /* the lamps' glows */
 	FP_HDR_COPY, /* the world target into its other format */
+	FP_VEIL, /* the zone-in veil: black over the scene */
 	FP_COUNT,
 };
 static struct {
@@ -609,6 +611,9 @@ static void empty_trash(Frame *f)
 		else if (t->kind == 4)
 			vkDestroyPipeline(g_dev, (VkPipeline)(uintptr_t)t->h,
 					  NULL);
+		else if (t->kind == 5)
+			vkDestroyQueryPool(g_dev, (VkQueryPool)(uintptr_t)t->h,
+					   NULL);
 		else
 			vmaDestroyBuffer(g_vma, (VkBuffer)(uintptr_t)t->h,
 					 t->mem);
@@ -708,7 +713,8 @@ static void ts_frame_start(VkCommandBuffer cb)
 static int ts_begin(VkCommandBuffer cb, int pass)
 {
 	uint32_t i = g_ts_n[g_frame];
-	if (g_ts_state[g_frame] != 1 || i >= TS_MAX)
+
+	if (pass < 0 || g_ts_state[g_frame] != 1 || i >= TS_MAX)
 		return -1;
 	vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 			    g_ts_pool[g_frame], 2 * i);
@@ -834,6 +840,8 @@ static void gt_collect(void)
 	g_gt_frames = g_gt_frame_ns = 0;
 }
 
+static void gi_nl_read(uint32_t slot);
+
 static void frame_begin(void)
 {
 	if (g_frame_open)
@@ -846,6 +854,7 @@ static void frame_begin(void)
 	if (gfx_tracing)
 		gfx_trace.gpu_wait_ns += gfx_now_ns() - t0;
 	ts_read(g_frame);
+	gi_nl_read(g_frame);
 	if (g_gt_on > 0)
 		gt_collect();
 	completed();
@@ -1994,22 +2003,35 @@ typedef struct PipeKey {
 
 #define PIPE_FAILED ((void *)1)
 #define PIPE_MAGIC 0x314B5056u /* "VPK1" */
+#define SCENE_PIPE_MAGIC 0x31534B56u /* "VKS1" */
 
 typedef struct PipeEntry {
 	void *_Atomic state; /* NULL building, PIPE_FAILED, or the VkPipeline */
 } PipeEntry;
 
+struct scene_pipe {
+	_Atomic(void *) state; /* NULL building, PIPE_FAILED, or VkPipeline */
+	uint32_t key[3];
+};
+
+static VkPipeline world_build_key(const uint32_t key[3]);
+static void scene_pipe_record(const uint32_t key[3]);
+
 typedef struct PipeJob {
+	int scene;
 	PipeKey k;
 	uint32_t *vs, *ps;
 	uint32_t nvs, nps;
 	PipeEntry *e;
+	uint32_t skey[3];
+	struct scene_pipe *se;
 	int record;
 	struct PipeJob *next;
 } PipeJob;
 
 static int g_sync_pipelines;
-static char g_pipe_cache[1024], g_vk_cache_file[1024];
+static char g_pipe_cache[1024], g_scene_pipe_file[1024], g_vk_cache_file[1024];
+static _Atomic uint32_t g_scene_pipe_count;
 static pthread_mutex_t g_job_lock = PTHREAD_MUTEX_INITIALIZER,
 		       g_file_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_job_cond = PTHREAD_COND_INITIALIZER;
@@ -2413,8 +2435,32 @@ static void record_job(const PipeJob *j)
 	pthread_mutex_unlock(&g_file_lock);
 }
 
+static int scene_pipe_sync(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("FFXI_SCENE_PIPE_SYNC");
+
+		on = e && *e && strcmp(e, "0");
+	}
+	return on || g_sync_pipelines;
+}
+
 static void run_job(PipeJob *j)
 {
+	if (j->scene) {
+		VkPipeline p = world_build_key(j->skey);
+
+		atomic_store(&j->se->state, p ? (void *)p : PIPE_FAILED);
+		if (p) {
+			atomic_fetch_add(&g_scene_pipe_count, 1);
+			if (j->record)
+				scene_pipe_record(j->skey);
+		}
+		free(j);
+		return;
+	}
 	VkPipeline p = build_pipeline(&j->k, j->vs, j->ps);
 	atomic_store(&j->e->state, p ? (void *)p : PIPE_FAILED);
 	if (p && j->record)
@@ -2458,6 +2504,36 @@ static void queue_job(const PipeKey *k, const uint32_t *vs, uint32_t nvs,
 		memcpy(j->ps, ps, 4u * nps), j->nps = nps;
 	g_prof.pipelines++;
 	if (g_sync_pipelines || !g_workers) {
+		run_job(j);
+		return;
+	}
+	pthread_mutex_lock(&g_job_lock);
+	if (g_jobs_tail)
+		g_jobs_tail->next = j;
+	else
+		g_jobs = j;
+	g_jobs_tail = j;
+	pthread_cond_signal(&g_job_cond);
+	pthread_mutex_unlock(&g_job_lock);
+}
+
+static void queue_scene_job(struct scene_pipe *se, const uint32_t key[3],
+			    int record)
+{
+	PipeJob *j = (PipeJob *)calloc(1, sizeof(*j));
+
+	if (!j) {
+		atomic_store(&se->state, PIPE_FAILED);
+		return;
+	}
+	j->scene = 1;
+	j->skey[0] = key[0];
+	j->skey[1] = key[1];
+	j->skey[2] = key[2];
+	j->se = se;
+	j->record = record;
+	g_prof.pipelines++;
+	if (scene_pipe_sync() || !g_workers) {
 		run_job(j);
 		return;
 	}
@@ -2545,12 +2621,16 @@ static void vk_cache_load(void)
 static void vk_cache_save(void)
 {
 	static uint64_t last, last_count;
-	if (!g_vk_cache_file[0] || g_pipes.n == last_count)
+	uint64_t total = (uint64_t)g_pipes.n +
+			 (uint64_t)atomic_load(&g_scene_pipe_count);
+
+	if (!g_vk_cache_file[0] || total == last_count)
 		return;
 	uint64_t now = gfx_now_ns();
 	if (last && now - last < 60000000000ull)
 		return;
-	last = now, last_count = g_pipes.n;
+	last = now;
+	last_count = total;
 	size_t n = 0;
 	if (vkGetPipelineCacheData(g_dev, g_vkcache, &n, NULL) != VK_SUCCESS ||
 	    !n)
@@ -7199,12 +7279,12 @@ static struct {
 	} *fmod;
 	uint32_t nfmod, capfmod;
 	VkShaderModule cast[2][2]; /* the casters': [stage][C_CHARS] */
-	struct {
-		uint32_t key[3];
-		VkPipeline p;
-	} *pipe; /* (grown: each setting's combination is another) */
+	/* grown pointer list: each entry keeps a stable address for workers */
+	struct scene_pipe **pipe;
 	uint32_t npipe, cappipe;
 } g_world;
+
+static pthread_mutex_t g_world_mod_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static const VkDynamicState WORLD_DYNAMIC[] = {
 	VK_DYNAMIC_STATE_VIEWPORT,	     VK_DYNAMIC_STATE_SCISSOR,
@@ -7370,11 +7450,14 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 	if (!fragment || !(k & WK_SHADOW))
 		sv = 0;
 	if (!fragment) {
-		VkShaderModule *m =
-			&g_world.vs[(chars ? 128u : 0u) | (k & 127u)];
+		uint32_t idx = (chars ? 128u : 0u) | (k & 127u);
+		VkShaderModule m;
 
-		if (*m)
-			return *m;
+		pthread_mutex_lock(&g_world_mod_lock);
+		m = g_world.vs[idx];
+		pthread_mutex_unlock(&g_world_mod_lock);
+		if (m)
+			return m;
 		char d[320];
 
 		snprintf(d, sizeof(d),
@@ -7385,19 +7468,38 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 			 !!(k & WK_PIXEL), !!(k & WK_ATEST), !!(k & WK_SHADOW),
 			 !!(k & WK_AO), !!(k & WK_SPEC), !!(k & WK_LAMPS),
 			 !!(k & WK_GI));
-		*m = compile_with(d, chars ? CHARS_GLSL : WORLD_GLSL, 0);
-		if (!*m)
+		m = compile_with(d, chars ? CHARS_GLSL : WORLD_GLSL, 0);
+		if (!m) {
 			fprintf(stderr,
 				"[recomp] gfx: scene renderer %s functions failed\n",
 				chars ? "characters'" : "zone's");
-		return *m;
+			return VK_NULL_HANDLE;
+		}
+		pthread_mutex_lock(&g_world_mod_lock);
+		VkShaderModule had = g_world.vs[idx];
+
+		if (had) {
+			pthread_mutex_unlock(&g_world_mod_lock);
+			vkDestroyShaderModule(g_dev, m, NULL);
+			return had;
+		}
+		g_world.vs[idx] = m;
+		pthread_mutex_unlock(&g_world_mod_lock);
+		return m;
 	}
 	uint32_t key = (uint32_t)(chars != 0) << 13 | (sv & 63u) << 7 |
 		       (k & 127u);
+	VkShaderModule m = VK_NULL_HANDLE;
 
+	pthread_mutex_lock(&g_world_mod_lock);
 	for (uint32_t i = 0; i < g_world.nfmod; ++i)
-		if (g_world.fmod[i].key == key)
-			return g_world.fmod[i].m;
+		if (g_world.fmod[i].key == key) {
+			m = g_world.fmod[i].m;
+			break;
+		}
+	pthread_mutex_unlock(&g_world_mod_lock);
+	if (m)
+		return m;
 	char d[320];
 
 	snprintf(d, sizeof(d),
@@ -7411,19 +7513,29 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 		 !!(k & WK_AO), !!(k & WK_SPEC), !!(k & WK_LAMPS),
 		 !!(k & WK_GI), sv & 3u, (sv >> 2) & 3u, !!(sv & SV_CHARSH),
 		 !!(sv & SV_BAND));
-	VkShaderModule m = compile_with(d, chars ? CHARS_GLSL : WORLD_GLSL, 1);
-
-	if (!m)
+	m = compile_with(d, chars ? CHARS_GLSL : WORLD_GLSL, 1);
+	if (!m) {
 		fprintf(stderr,
 			"[recomp] gfx: scene renderer %s functions failed\n",
 			chars ? "characters'" : "zone's");
+		return VK_NULL_HANDLE;
+	}
+	pthread_mutex_lock(&g_world_mod_lock);
+	for (uint32_t i = 0; i < g_world.nfmod; ++i)
+		if (g_world.fmod[i].key == key) {
+			VkShaderModule had = g_world.fmod[i].m;
+
+			pthread_mutex_unlock(&g_world_mod_lock);
+			vkDestroyShaderModule(g_dev, m, NULL);
+			return had;
+		}
 	if (g_world.nfmod == g_world.capfmod) {
 		uint32_t cap = g_world.capfmod ? 2 * g_world.capfmod : 64;
 		void *p = realloc(g_world.fmod, cap * sizeof(*g_world.fmod));
 
 		if (!p) {
-			if (m)
-				vkDestroyShaderModule(g_dev, m, NULL);
+			pthread_mutex_unlock(&g_world_mod_lock);
+			vkDestroyShaderModule(g_dev, m, NULL);
 			return VK_NULL_HANDLE;
 		}
 		g_world.fmod = p;
@@ -7431,12 +7543,141 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 	}
 	g_world.fmod[g_world.nfmod].key = key;
 	g_world.fmod[g_world.nfmod++].m = m;
+	pthread_mutex_unlock(&g_world_mod_lock);
 	return m;
+}
+
+static VkPipeline world_build_key(const uint32_t key[3])
+{
+	int chars = (int)(key[0] & 1u);
+	int blend = (int)((key[0] >> 1) & 1u);
+	int has_stencil = (int)((key[0] >> 2) & 1u);
+	uint32_t k = (key[0] >> 3) & 0x7fu;
+	uint32_t sv = (k & WK_SHADOW) ? ((key[0] >> 10) & 0x3fu) : 0u;
+	VkFormat color = (VkFormat)key[1];
+	VkFormat df = (VkFormat)key[2];
+	VkFormat sf = has_stencil ? df : VK_FORMAT_UNDEFINED;
+	VkShaderModule vs = world_module(chars, k, sv, 0);
+	VkShaderModule fs = world_module(chars, k, sv, 1);
+
+	if (!vs || !fs)
+		return VK_NULL_HANDLE;
+	VkPipelineColorBlendAttachmentState bs = { 0 };
+
+	bs.colorWriteMask = 0xF;
+	if (blend) {
+		bs.blendEnable = VK_TRUE;
+		bs.srcColorBlendFactor = bs.srcAlphaBlendFactor =
+			VK_BLEND_FACTOR_SRC_ALPHA;
+		bs.dstColorBlendFactor = bs.dstAlphaBlendFactor =
+			VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	}
+	return make_pipeline(vs, fs, g_world.layout, &bs, color, df, sf,
+			     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+			     VK_POLYGON_MODE_FILL, WORLD_DYNAMIC,
+			     sizeof(WORLD_DYNAMIC) / sizeof(VkDynamicState), 0);
+}
+
+static void scene_pipe_record(const uint32_t key[3])
+{
+	if (!g_scene_pipe_file[0])
+		return;
+	pthread_mutex_lock(&g_file_lock);
+	FILE *f = fopen(g_scene_pipe_file, "ab");
+
+	if (f) {
+		uint32_t rec[4] = { SCENE_PIPE_MAGIC, key[0], key[1], key[2] };
+
+		fwrite(rec, 4, 4, f);
+		fclose(f);
+	}
+	pthread_mutex_unlock(&g_file_lock);
+}
+
+static struct scene_pipe *scene_pipe_find(const uint32_t key[3])
+{
+	for (uint32_t i = 0; i < g_world.npipe; ++i)
+		if (g_world.pipe[i]->key[0] == key[0] &&
+		    g_world.pipe[i]->key[1] == key[1] &&
+		    g_world.pipe[i]->key[2] == key[2])
+			return g_world.pipe[i];
+	return NULL;
+}
+
+/*
+ * Ready pipeline for key, else the ready subset variant with the most effect
+ * bits enabled. Candidates must match formats, blend, pixel mode and alpha
+ * test, and never use an effect whose descriptors were not bound for key.
+ */
+static VkPipeline scene_pipe_near(const uint32_t key[3])
+{
+	const uint32_t fx_mask =
+		(uint32_t)(WK_SHADOW | WK_AO | WK_SPEC | WK_LAMPS | WK_GI) << 3;
+	const uint32_t sv_mask = 0x3fu << 10;
+	const uint32_t fixed_mask = ~(fx_mask | sv_mask);
+	uint32_t want_fx = key[0] & fx_mask;
+	VkPipeline best = VK_NULL_HANDLE;
+	int score = -1;
+
+	for (uint32_t i = 0; i < g_world.npipe; ++i) {
+		struct scene_pipe *e = g_world.pipe[i];
+		void *st = atomic_load(&e->state);
+
+		if (!st || st == PIPE_FAILED || e->key[1] != key[1] ||
+		    e->key[2] != key[2])
+			continue;
+		if (e->key[0] == key[0])
+			return (VkPipeline)st;
+		if ((e->key[0] ^ key[0]) & fixed_mask)
+			continue;
+		uint32_t cand_fx = e->key[0] & fx_mask;
+
+		if (cand_fx & ~want_fx)
+			continue;
+		if ((cand_fx & ((uint32_t)WK_SHADOW << 3)) &&
+		    ((e->key[0] ^ key[0]) & sv_mask))
+			continue;
+		int sc = __builtin_popcount(cand_fx);
+
+		if (sc > score) {
+			score = sc;
+			best = (VkPipeline)st;
+		}
+	}
+	return best;
+}
+
+static VkPipeline world_pipe(const uint32_t key[3], int record)
+{
+	struct scene_pipe *e = scene_pipe_find(key);
+
+	if (!e) {
+		if (g_world.npipe == g_world.cappipe) {
+			uint32_t nc = g_world.cappipe ? 2 * g_world.cappipe :
+							64;
+			struct scene_pipe **np = (struct scene_pipe **)realloc(
+				g_world.pipe, nc * sizeof(*np));
+			if (!np)
+				return scene_pipe_near(key);
+			g_world.pipe = np;
+			g_world.cappipe = nc;
+		}
+		e = (struct scene_pipe *)calloc(1, sizeof(*e));
+		if (!e)
+			return scene_pipe_near(key);
+		e->key[0] = key[0];
+		e->key[1] = key[1];
+		e->key[2] = key[2];
+		g_world.pipe[g_world.npipe++] = e;
+		queue_scene_job(e, key, record);
+	}
+	return scene_pipe_near(key);
 }
 
 /*
  * A pipeline into the current targets: the zone's or the characters', with
- * effects k (WK_*), blended or not
+ * effects k (WK_*), blended or not. Queued in the background on first use;
+ * returns the nearest ready fallback while building.
  */
 static VkPipeline world_pipeline(int chars, uint32_t k, int blend,
 				 GfxTex *depth)
@@ -7444,47 +7685,76 @@ static VkPipeline world_pipeline(int chars, uint32_t k, int blend,
 	if (chars)
 		k &= ~(uint32_t)(WK_PIXEL | WK_ATEST);
 	uint32_t sv = (k & WK_SHADOW) ? sh_variant(chars) : 0;
-	uint32_t df = depth ? (uint32_t)depth->vf : 0,
-		 sf = depth && depth->has_stencil ? df : 0;
+	uint32_t df = depth ? (uint32_t)depth->vf : 0;
+	uint32_t sf = depth && depth->has_stencil ? df : 0;
 	uint32_t key[3] = { (uint32_t)(chars != 0) |
 				    (uint32_t)(blend != 0) << 1 |
-				    (uint32_t)(sf != 0) << 2 | (k & 127u) << 3 |
-				    (sv & 63u) << 10,
+				    (uint32_t)(sf != 0) << 2 |
+				    (k & 0x7fu) << 3 | (sv & 63u) << 10,
 			    (uint32_t)g_rt->vf, df };
-	for (uint32_t i = 0; i < g_world.npipe; ++i)
-		if (g_world.pipe[i].key[0] == key[0] &&
-		    g_world.pipe[i].key[1] == key[1] &&
-		    g_world.pipe[i].key[2] == key[2])
-			return g_world.pipe[i].p;
-	if (g_world.npipe == g_world.cappipe)
-		g_world.cappipe = g_world.cappipe ? 2 * g_world.cappipe : 64,
-		g_world.pipe = realloc(g_world.pipe,
-				       g_world.cappipe * sizeof *g_world.pipe);
-	VkShaderModule vs = world_module(chars, k, sv, 0),
-		       fs = world_module(chars, k, sv, 1);
-	VkPipeline p = VK_NULL_HANDLE;
-	if (vs && fs) {
-		VkPipelineColorBlendAttachmentState bs = { 0 };
-		bs.colorWriteMask = 0xF;
-		if (blend) {
-			bs.blendEnable = VK_TRUE;
-			bs.srcColorBlendFactor = bs.srcAlphaBlendFactor =
-				VK_BLEND_FACTOR_SRC_ALPHA;
-			bs.dstColorBlendFactor = bs.dstAlphaBlendFactor =
-				VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-		}
-		p = make_pipeline(
-			vs, fs, g_world.layout, &bs, g_rt->vf, (VkFormat)df,
-			(VkFormat)sf, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-			VK_POLYGON_MODE_FILL, WORLD_DYNAMIC,
-			sizeof WORLD_DYNAMIC / sizeof WORLD_DYNAMIC[0], 0);
+
+	return world_pipe(key, !scene_pipe_sync());
+}
+
+static int scene_pipe_key_valid(const uint32_t key[3])
+{
+	VkFormat color = (VkFormat)key[1];
+	VkFormat df = (VkFormat)key[2];
+	int has_stencil = (int)((key[0] >> 2) & 1u);
+
+	if (key[0] >> 16)
+		return 0;
+	if (color != VK_FORMAT_B8G8R8A8_UNORM &&
+	    color != VK_FORMAT_R16G16B16A16_SFLOAT)
+		return 0;
+	if (df != VK_FORMAT_UNDEFINED && df != VK_FORMAT_D16_UNORM &&
+	    df != g_depth_format)
+		return 0;
+	if (has_stencil && df != g_depth_format)
+		return 0;
+	return 1;
+}
+
+/* At start-up: rebuild scene renderer pipelines seen in earlier sessions. */
+static void scene_pipes_prewarm(void)
+{
+	char dir[900];
+	uint32_t rec[4], n = 0;
+
+	if (scene_pipe_sync() || !cache_dir(dir, sizeof(dir)))
+		return;
+	snprintf(g_scene_pipe_file, sizeof(g_scene_pipe_file),
+		 "%s/scene_pipelines-vk.v1", dir);
+	FILE *f = fopen(g_scene_pipe_file, "rb");
+
+	if (!f)
+		return;
+	if (!world_init()) {
+		fclose(f);
+		return;
 	}
-	/* A failure is kept too, so it is not retried every draw. */
-	g_world.pipe[g_world.npipe].key[0] = key[0],
-	g_world.pipe[g_world.npipe].key[1] = key[1],
-	g_world.pipe[g_world.npipe].key[2] = key[2];
-	g_world.pipe[g_world.npipe++].p = p;
-	return p;
+	while (fread(rec, 4, 4, f) == 4 && rec[0] == SCENE_PIPE_MAGIC) {
+		uint32_t key[3] = { rec[1], rec[2], rec[3] };
+
+		if (!scene_pipe_key_valid(key))
+			continue;
+		if (key[0] & 1u)
+			key[0] &= ~((uint32_t)(WK_PIXEL | WK_ATEST) << 3);
+		if (!(key[0] & ((uint32_t)WK_SHADOW << 3)))
+			key[0] &= ~(0x3fu << 10);
+		if (!scene_pipe_find(key)) {
+			uint32_t prev = g_world.npipe;
+
+			world_pipe(key, 0);
+			if (g_world.npipe > prev)
+				n++;
+		}
+	}
+	fclose(f);
+	if (n)
+		fprintf(stderr,
+			"[recomp] gfx: building %u scene renderer pipelines in the background\n",
+			n);
 }
 
 static void desc_write(VkWriteDescriptorSet *w, uint32_t binding,
@@ -8557,7 +8827,8 @@ static int cam_cut(void)
 typedef struct GiU {
 	/*
 	 * x 1: looked up per pixel (scene 2). y 1: the shadows' zone layer is
-	 * there. w: world units between probes.
+	 * there. z 1: a warm-up pass that does not count. w: world units
+	 * between probes.
 	 */
 	float org[4];
 	int32_t base[4]; /* the grid's lowest cell; w 1 if the grid exists */
@@ -8584,7 +8855,7 @@ static struct {
 	VkDescriptorSetLayout dsl;
 	VkPipelineLayout layout;
 	VkPipeline flatten, scroll, trace, birr, bdis;
-	VkQueryPool csize; /* the zone's structure's compacted size */
+	VkPipeline args, trace_new, birr_new, bdis_new;
 	VkSampler rep; /* zone textures for flattening (repeat, mips) */
 	GfxTex *nozm; /* bound for the shadows' zone layer when there is none */
 	/*
@@ -8596,16 +8867,23 @@ static struct {
 	uint32_t ntri;
 	/*
 	 * The probes: the irradiance and distance atlases, their states, cells,
-	 * and an update's rays
+	 * an update's rays, and the new-probe priority list (NL)
 	 */
 	GfxTex *irr, *dis;
-	RtBuf ps, pc, rb;
-	int clear; /* ps and pc zeroed before the next update */
-	uint32_t quality;
+	RtBuf ps, pc, rb, nl;
+	VkBuffer nl_host;
+	VmaAllocation nl_host_m;
+	void *nl_host_p;
+	uint8_t nl_host_valid[FRAMES];
+	uint32_t nl_last;
+	int clear; /* ps, pc and nl zeroed before the next update */
+	uint32_t quality, stride;
 	uint32_t failed; /* qualities that failed, a bit each: not retried */
 	uint64_t updated; /* the frame they were last traced */
 	uint32_t phase;
 	uint32_t seed;
+	int warm; /* trace every probe before the next frame draws */
+	int32_t last[3]; /* the grid's lowest cell when last traced */
 	int on; /* this batch's zone and characters take the bounce light */
 	GiU u;
 } g_gi;
@@ -10166,7 +10444,8 @@ static void rt_free(RtBuf *b)
  *
  * The work is recorded into the frame's command buffer outside a pass, where
  * Metal commits its own command buffer ahead of the frame's. The zone's
- * structure is built and waited for once, as it loads. Without ray queries
+ * structure builds asynchronously in the background (sync with
+ * FFXI_GI_ZONE_WAIT) and activates once the GPU finishes. Without ray queries
  * (g_has_rt) both calls do nothing. Both atlases are RGBA16F. Metal's distance
  * atlas is RG16F, an extended storage format here.
  */
@@ -10226,6 +10505,21 @@ static const char GI_KERNELS_GLSL[] =
 	"  vec3 alb = min(2.0 * tc.rgb * vc.rgb, vec3(0.9));\n"
 	"  attr[o] = uvec2(packUnorm4x8(vec4(alb, float(I.b.x & 2u) / 255.0)), packUnorm2x16(gi_oct(fn) * 0.5 + 0.5));\n"
 	"}\n"
+	"#elif defined(GI_NEW_ARGS)\n"
+	/*
+	 * After GI_SCROLL: takes up to X.y untraced probes from NL for this
+	 * frame, writes indirect dispatch args (trace at 4..6, maps at 8..10),
+	 * saves the total in NL[1], and resets NL[0] for the next frame.
+	 */
+	"layout(local_size_x = 1) in;\n"
+	"layout(std140, set = 0, binding = 16) uniform XB { uvec4 X; };\n"
+	"layout(std430, set = 0, binding = 17) buffer NLB { uint NL[]; };\n"
+	"void main() {\n"
+	"  uint n = NL[0], m = min(n, X.y);\n"
+	"  NL[0] = 0u; NL[1] = n; NL[2] = m;\n"
+	"  NL[4] = m > 0u ? X.z : 0u; NL[5] = m; NL[6] = m > 0u ? 1u : 0u;\n"
+	"  NL[8] = m; NL[9] = m > 0u ? 1u : 0u; NL[10] = m > 0u ? 1u : 0u;\n"
+	"}\n"
 	"#else\n"
 	"#define GI_B_GU 0\n#define GI_B_PS 1\n#define GI_B_IR 8\n#define GI_B_DS 9\n#define GI_PS_Q\n" GI_GLSL
 	/* Probe l's world cell */
@@ -10242,14 +10536,19 @@ static const char GI_KERNELS_GLSL[] =
 	"  float ph = 6.2831853 * fract(float(r) * 0.6180340);\n"
 	"  return normalize((G.rot * vec4(cos(ph) * s, sin(ph) * s, z, 0.0)).xyz);\n"
 	"}\n"
-	"#if defined(GI_SCROLL)\n" /* the cells new to the grid: cleared, not used till traced */
+	"#if defined(GI_SCROLL)\n" /* the cells new to the grid: cleared, queued on NL */
 	"layout(local_size_x = 64) in;\n"
 	"layout(std430, set = 0, binding = 2) buffer PCB { ivec4 PC[]; };\n"
+	"layout(std430, set = 0, binding = 17) buffer NLB { uint NL[]; };\n"
 	"void main() {\n"
 	"  uint l = gl_GlobalInvocationID.x;\n"
 	"  if (l >= uint(G.dims.w)) return;\n"
 	"  ivec3 c = gi_cell(l);\n"
 	"  if (any(notEqual(PC[l].xyz, c)) || PC[l].w == 0) { PC[l] = ivec4(c, 1); PS[l] = 0u; }\n"
+	"  if ((PS[l] & 1u) == 0u) {\n"
+	"    uint i = atomicAdd(NL[0], 1u);\n"
+	"    if (i < uint(G.dims.w)) NL[16u + i] = l;\n"
+	"  }\n"
 	"}\n"
 	"#elif defined(GI_TRACE)\n"
 	/*
@@ -10266,6 +10565,9 @@ static const char GI_KERNELS_GLSL[] =
 	"layout(std140, set = 0, binding = 7) uniform SHB { mat4 m[4]; vec4 cas[4]; vec4 cbox[4]; vec4 dir; vec4 cam; vec4 info;\n"
 	"  mat4 cm[4]; vec4 ctx; vec4 pk; vec4 sdir; vec4 sdirc[4]; } S;\n"
 	"layout(set = 0, binding = 14) uniform sampler2DArray zm;\n"
+	"#if defined(GI_LIST)\n"
+	"layout(std430, set = 0, binding = 17) readonly buffer NLB { uint NL[]; };\n"
+	"#endif\n"
 	/*
 	 * The sun's or moon's shadow at X (normal n) from the zone's cascades,
 	 * in one texel read. 1 lit, 0 shadowed, -1 outside them (then a ray is
@@ -10285,8 +10587,15 @@ static const char GI_KERNELS_GLSL[] =
 	"  return -1.0;\n"
 	"}\n"
 	"void main() {\n"
-	"  uint r = gl_GlobalInvocationID.x, u = gl_GlobalInvocationID.y, l = u * G.n.y + G.n.z;\n"
+	"  uint r = gl_GlobalInvocationID.x, u = gl_GlobalInvocationID.y;\n"
+	"#if defined(GI_LIST)\n"
+	"  if (r >= G.n.x || u >= NL[2]) return;\n"
+	"  uint l = NL[16u + u];\n"
+	"  if (l >= uint(G.dims.w)) return;\n"
+	"#else\n"
+	"  uint l = u * G.n.y + G.n.z;\n"
 	"  if (r >= G.n.x || l >= uint(G.dims.w)) return;\n"
+	"#endif\n"
 	"  vec3 o = vec3(gi_cell(l)) * G.org.w, d = gi_ray(r);\n"
 	"  vec4 res = vec4(0.0, 0.0, 0.0, 1e4);\n"
 	"  rayQueryEXT q;\n"
@@ -10332,27 +10641,33 @@ static const char GI_KERNELS_GLSL[] =
 	"}\n"
 	"#else\n"
 	/*
-	 * GI_BLEND: a probe's map from its rays. The map is GI_TS texels a
-	 * side, with a one-texel border round N inside. Thread tid is the
-	 * texel, gid the update slot. The border is copied from the inside as
-	 * the octahedron folds, so bilinear lookups wrap across its edges. With
-	 * GI_DIS 1 it makes the distance map (mean and square, sharp weights),
-	 * else the irradiance (cosine-weighted, plus the sky's share). The
-	 * irradiance pass also marks the probe traced, and marks it inside
-	 * something when a quarter of its rays hit backfaces.
+	 * GI_BLEND: a probe's map from its rays. Progressive blending uses the
+	 * probe's update count in PS[l] >> 8 (left at 0 on early warm-up passes
+	 * via G.org.z), and caps hysteresis at 0.5 on >2x irradiance jumps when
+	 * X.x bit 0 is set.
 	 */
 	"layout(local_size_x = GI_TS, local_size_y = GI_TS) in;\n"
 	"layout(std430, set = 0, binding = 5) readonly buffer RBB { vec4 RB[]; };\n"
 	"layout(set = 0, binding = 15, rgba16f) uniform image2D m;\n"
+	"layout(std140, set = 0, binding = 16) uniform XB { uvec4 X; };\n"
+	"#if defined(GI_LIST)\n"
+	"layout(std430, set = 0, binding = 17) readonly buffer NLB { uint NL[]; };\n"
+	"#endif\n"
 	"shared vec4 tg[GI_TS * GI_TS];\n"
 	"void main() {\n"
 	"  const int N = GI_TS - 2;\n"
 	"  uvec2 tid = gl_LocalInvocationID.xy;\n"
-	"  uint u = gl_WorkGroupID.x, l = u * G.n.y + G.n.z;\n"
+	"  uint u = gl_WorkGroupID.x;\n"
+	"#if defined(GI_LIST)\n"
+	"  uint l = u < NL[2] ? NL[16u + u] : 0xffffffffu;\n"
+	"#else\n"
+	"  uint l = u * G.n.y + G.n.z;\n"
+	"#endif\n"
 	"  if (l >= uint(G.dims.w)) return;\n" /* (the whole group) */
 	"  ivec3 s = ivec3(int(l) % G.dims.x, (int(l) / G.dims.x) % G.dims.y, int(l) / (G.dims.x * G.dims.y));\n"
 	"  ivec2 org = ivec2(s.x + G.dims.x * s.y, s.z) * GI_TS;\n"
-	"  bool fresh = (PS[l] & 1u) == 0u;\n"
+	"  uint cnt = PS[l] >> 8u;\n"
+	"  float h = min(G.tr.y, float(cnt) / float(cnt + 1u));\n"
 	"  if (tid.x >= 1u && tid.y >= 1u && tid.x <= uint(N) && tid.y <= uint(N)) {\n"
 	"    vec3 dir = gi_unoct(((vec2(tid) - 0.5) / float(N)) * 2.0 - 1.0);\n"
 	"    vec4 sum = vec4(0.0);\n"
@@ -10372,7 +10687,15 @@ static const char GI_KERNELS_GLSL[] =
 	"    }\n"
 	"    vec4 nv = ws > 1e-6 ? sum / ws : vec4(0.0);\n"
 	"    vec4 old = imageLoad(m, org + ivec2(tid));\n"
-	"    tg[tid.y * uint(GI_TS) + tid.x] = fresh ? nv : mix(nv, old, G.tr.y);\n"
+	"    float hh = h;\n"
+	"#if !GI_DIS\n"
+	"    if ((X.x & 1u) != 0u) {\n"
+	"      const vec3 lw = vec3(0.2126, 0.7152, 0.0722);\n"
+	"      float a = dot(nv.rgb, lw) + 0.01, b = dot(old.rgb, lw) + 0.01;\n"
+	"      if (max(a, b) > 2.0 * min(a, b)) hh = min(h, 0.5);\n"
+	"    }\n"
+	"#endif\n"
+	"    tg[tid.y * uint(GI_TS) + tid.x] = cnt == 0u ? nv : mix(nv, old, hh);\n"
 	"  }\n"
 	"  barrier();\n"
 	"  uint x = tid.x, y = tid.y, e = uint(GI_TS - 1), sx = x, sy = y;\n"
@@ -10384,7 +10707,8 @@ static const char GI_KERNELS_GLSL[] =
 	"  if (x == 0u && y == 0u) {\n"
 	"    uint bf = 0u;\n"
 	"    for (uint r = 0u; r < G.n.x; ++r) bf += RB[u * G.n.x + r].w < 0.0 ? 1u : 0u;\n"
-	"    PS[l] = 1u | (bf * 4u > G.n.x ? 2u : 0u);\n"
+	"    uint nc = min(cnt + (G.org.z > 0.5 ? 0u : 1u), 255u);\n"
+	"    PS[l] = 1u | (bf * 4u > G.n.x ? 2u : 0u) | (nc << 8u);\n"
 	"  }\n"
 	"#endif\n"
 	"}\n"
@@ -10409,8 +10733,50 @@ enum {
 	GB_FI = 13,
 	GB_ZM = 14,
 	GB_IMG = 15,
-	GB_COUNT = 16,
+	GB_X = 16,
+	GB_NL = 17,
+	GB_COUNT = 18,
 };
+
+/* New-probe list words (GI_NEW_ARGS): trace args, map args, probe indices. */
+#define GI_NL_TRACE 4
+#define GI_NL_MAPS 8
+#define GI_NL_LIST 16
+
+/* Debug switches matching gfx_gi_metal.inc for A/B checks. */
+enum {
+	GI_NO_NEW_FIRST = 1,
+	GI_FIXED_HYST = 2,
+	GI_NO_FAST_BLEND = 4,
+	GI_NO_GAP_WARM = 8,
+	GI_ZONE_WAIT = 16,
+};
+
+static unsigned int gi_off(void)
+{
+	static const char *const names[] = {
+		"FFXI_GI_NO_NEW_FIRST",	 "FFXI_GI_FIXED_HYST",
+		"FFXI_GI_NO_FAST_BLEND", "FFXI_GI_NO_GAP_WARM",
+		"FFXI_GI_ZONE_WAIT",
+	};
+	static int got;
+	static unsigned int m;
+
+	if (got)
+		return m;
+	got = 1;
+	for (unsigned int i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+		const char *v = getenv(names[i]);
+
+		if (v && *v && strcmp(v, "0")) {
+			m |= 1u << i;
+			fprintf(stderr,
+				"[recomp] gfx: scene bounce light: %s set\n",
+				names[i]);
+		}
+	}
+	return m;
+}
 
 static VkPipeline gi_kernel(const char *defines)
 {
@@ -10465,6 +10831,8 @@ static int gi_init(void)
 		VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+		VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 	};
 	VkDescriptorSetLayoutBinding b[GB_COUNT];
 	for (uint32_t i = 0; i < GB_COUNT; ++i)
@@ -10483,18 +10851,23 @@ static int gi_init(void)
 	VK_CHECK(vkCreateSampler(g_dev, &si, NULL, &g_gi.rep));
 	g_gi.flatten = gi_kernel("#define GI_FLATTEN\n");
 	g_gi.scroll = gi_kernel("#define GI_SCROLL\n");
+	g_gi.args = gi_kernel("#define GI_NEW_ARGS\n");
 	g_gi.trace = gi_kernel("#define GI_TRACE\n");
+	g_gi.trace_new = gi_kernel("#define GI_TRACE\n#define GI_LIST\n");
 	g_gi.bdis = gi_kernel(
 		"#define GI_BLEND\n#define GI_DIS 1\n#define GI_TS 16\n");
 	g_gi.birr = gi_kernel(
 		"#define GI_BLEND\n#define GI_DIS 0\n#define GI_TS 8\n");
+	g_gi.bdis_new = gi_kernel(
+		"#define GI_BLEND\n#define GI_DIS 1\n#define GI_TS 16\n"
+		"#define GI_LIST\n");
+	g_gi.birr_new = gi_kernel(
+		"#define GI_BLEND\n#define GI_DIS 0\n#define GI_TS 8\n"
+		"#define GI_LIST\n");
 	g_gi.nozm = gi_image(1, 1, 1);
-	VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
-	qi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
-	qi.queryCount = 1;
-	VK_CHECK(vkCreateQueryPool(g_dev, &qi, NULL, &g_gi.csize));
-	g_gi.ok = g_gi.flatten && g_gi.scroll && g_gi.trace && g_gi.bdis &&
-		  g_gi.birr && g_gi.rep && g_gi.nozm;
+	g_gi.ok = g_gi.flatten && g_gi.scroll && g_gi.args && g_gi.trace &&
+		  g_gi.trace_new && g_gi.bdis && g_gi.birr && g_gi.bdis_new &&
+		  g_gi.birr_new && g_gi.rep && g_gi.nozm;
 	if (!g_gi.ok)
 		atomic_fetch_add(&g_failures, 1);
 	return g_gi.ok;
@@ -10548,6 +10921,41 @@ static void tlas_info(VkAccelerationStructureGeometryKHR *tg,
 	tl->geometryCount = 1, tl->pGeometries = tg;
 }
 
+/*
+ * Zone structure build in flight on the GPU. Frames keep running without
+ * bounce light until gi_zone_poll sees wait_val complete and finishes
+ * compaction and TLAS creation.
+ */
+static struct {
+	int active;
+	uint64_t wait_val;
+	VkQueryPool csize_pool;
+	RtBuf pos, scratch, attr, blas_buf, tlas_buf, inst;
+	VkAccelerationStructureKHR blas, tlas;
+	uint32_t nitem, ntri;
+	VkDeviceSize full;
+	uint64_t t0;
+	double cpu_ms;
+} g_gi_pend;
+
+static void gi_pend_drop(void)
+{
+	if (g_gi_pend.blas)
+		trash(3, (uint64_t)(uintptr_t)g_gi_pend.blas, VK_NULL_HANDLE);
+	if (g_gi_pend.tlas)
+		trash(3, (uint64_t)(uintptr_t)g_gi_pend.tlas, VK_NULL_HANDLE);
+	if (g_gi_pend.csize_pool)
+		trash(5, (uint64_t)(uintptr_t)g_gi_pend.csize_pool,
+		      VK_NULL_HANDLE);
+	rt_free(&g_gi_pend.pos);
+	rt_free(&g_gi_pend.scratch);
+	rt_free(&g_gi_pend.attr);
+	rt_free(&g_gi_pend.blas_buf);
+	rt_free(&g_gi_pend.tlas_buf);
+	rt_free(&g_gi_pend.inst);
+	memset(&g_gi_pend, 0, sizeof(g_gi_pend));
+}
+
 /* Lets go of the zone's structure once the GPU is past it. */
 static void gi_drop(void)
 {
@@ -10562,31 +10970,171 @@ static void gi_drop(void)
 	g_gi.ntri = 0;
 }
 
+static void gi_zone_compact(VkCommandBuffer cb, VkDeviceSize csize)
+{
+	VkAccelerationStructureKHR small = VK_NULL_HANDLE;
+	RtBuf sbuf;
+
+	memset(&sbuf, 0, sizeof(sbuf));
+	if (!rt_structure_ex(&small, &sbuf, csize,
+			     VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+			     1)) {
+		rt_free(&sbuf);
+		return;
+	}
+	VkCopyAccelerationStructureInfoKHR ci = {
+		VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR
+	};
+
+	ci.src = g_gi_pend.blas;
+	ci.dst = small;
+	ci.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+	vkCmdCopyAccelerationStructureKHR(cb, &ci);
+	full_barrier(cb);
+	trash(3, (uint64_t)(uintptr_t)g_gi_pend.blas, VK_NULL_HANDLE);
+	rt_free(&g_gi_pend.blas_buf);
+	g_gi_pend.blas = small;
+	g_gi_pend.blas_buf = sbuf;
+}
+
+static const VkBufferUsageFlags GI_AS_INPUT =
+	VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+
+/*
+ * Finishes a completed BLAS build: reads the compacted size, records optional
+ * compaction and TLAS creation onto the current command buffer, and activates
+ * the structure for tracing.
+ */
+static void gi_zone_built(int waited)
+{
+	uint64_t t1 = gfx_now_ns();
+	VkDeviceSize csize = 0;
+
+	if (g_gi_pend.csize_pool) {
+		if (vkGetQueryPoolResults(g_dev, g_gi_pend.csize_pool, 0, 1,
+					  sizeof(csize), &csize, sizeof(csize),
+					  VK_QUERY_RESULT_64_BIT |
+						  VK_QUERY_RESULT_WAIT_BIT) !=
+		    VK_SUCCESS)
+			csize = 0;
+		trash(5, (uint64_t)(uintptr_t)g_gi_pend.csize_pool,
+		      VK_NULL_HANDLE);
+		g_gi_pend.csize_pool = VK_NULL_HANDLE;
+	}
+	rt_free(&g_gi_pend.pos);
+	rt_free(&g_gi_pend.scratch);
+	flush_pass();
+	gpu_sync();
+	VkCommandBuffer cb = g_cb;
+
+	if (csize && csize < g_gi_pend.full)
+		gi_zone_compact(cb, csize);
+	if (rt_buffer_ex(&g_gi_pend.inst,
+			 sizeof(VkAccelerationStructureInstanceKHR),
+			 GI_AS_INPUT, 1, 1) < 0) {
+		gi_pend_drop();
+		return;
+	}
+	tlas_instance((VkAccelerationStructureInstanceKHR *)g_gi_pend.inst.p,
+		      g_gi_pend.blas, 0, 0xFF);
+	vmaFlushAllocation(g_vma, g_gi_pend.inst.m, 0,
+			   sizeof(VkAccelerationStructureInstanceKHR));
+	VkAccelerationStructureGeometryKHR tg;
+	VkAccelerationStructureBuildGeometryInfoKHR tl;
+
+	tlas_info(&tg, &tl, g_gi_pend.inst.addr);
+	uint32_t one = 1;
+	VkAccelerationStructureBuildSizesInfoKHR tsz = {
+		VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
+	};
+
+	vkGetAccelerationStructureBuildSizesKHR(
+		g_dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tl,
+		&one, &tsz);
+	VkDeviceSize al = g_ray.scratch_align;
+	const VkBufferUsageFlags SB = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	RtBuf scratch;
+
+	memset(&scratch, 0, sizeof(scratch));
+	if (!rt_structure_ex(&g_gi_pend.tlas, &g_gi_pend.tlas_buf,
+			     tsz.accelerationStructureSize,
+			     VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, 1) ||
+	    rt_buffer_ex(&scratch, tsz.buildScratchSize + al, SB, 0, 1) < 0) {
+		rt_free(&scratch);
+		gi_pend_drop();
+		return;
+	}
+	tl.dstAccelerationStructure = g_gi_pend.tlas;
+	tl.scratchData.deviceAddress = (scratch.addr + al - 1) / al * al;
+	VkAccelerationStructureBuildRangeInfoKHR tr = { 1, 0, 0, 0 };
+	const VkAccelerationStructureBuildRangeInfoKHR *trp = &tr;
+
+	vkCmdBuildAccelerationStructuresKHR(cb, 1, &tl, &trp);
+	full_barrier(cb);
+	rt_free(&scratch);
+	g_dirty = 1;
+	g_gi.blas = g_gi_pend.blas;
+	g_gi.blas_buf = g_gi_pend.blas_buf;
+	g_gi.tlas = g_gi_pend.tlas;
+	g_gi.tlas_buf = g_gi_pend.tlas_buf;
+	g_gi.attr = g_gi_pend.attr;
+	g_gi.inst = g_gi_pend.inst;
+	g_gi.ntri = g_gi_pend.ntri;
+	uint64_t now = gfx_now_ns();
+	double cpu_ms = waited ? (double)(now - g_gi_pend.t0) / 1e6 :
+				 g_gi_pend.cpu_ms + (double)(now - t1) / 1e6;
+
+	fprintf(stderr,
+		"[recomp] gfx: scene bounce light: the zone's structure: %u items, %u triangles, %.1f MB (%.1f MB before compaction) + %.1f MB the triangles' colours and normals, %.1f ms on the game's thread, ready after %.1f ms\n",
+		g_gi_pend.nitem, g_gi_pend.ntri,
+		(double)g_gi.blas_buf.size / 1048576.0,
+		(double)g_gi_pend.full / 1048576.0,
+		(double)g_gi_pend.ntri * 8.0 / 1048576.0, cpu_ms,
+		(double)(now - g_gi_pend.t0) / 1e6);
+	memset(&g_gi_pend, 0, sizeof(g_gi_pend));
+}
+
+/* Picks up the pending zone structure once its GPU build finishes. */
+static void gi_zone_poll(void)
+{
+	if (!g_gi_pend.active)
+		return;
+	uint64_t v = 0;
+
+	vkGetSemaphoreCounterValue(g_dev, g_tl, &v);
+	if (v < g_gi_pend.wait_val)
+		return;
+	gi_zone_built(0);
+}
+
 void gfx_gi_zone(const GfxGiZone *z)
 {
 	if (!g_dev)
 		return;
+	gi_pend_drop();
 	gi_drop();
 	g_gi.updated = 0;
 	g_gi.clear = 1; /* every probe afresh */
+	g_gi.warm = 1;
 	if (!z || !z->nitem || !gi_init())
 		return;
 	uint64_t t0 = gfx_now_ns();
 	uint32_t ntri = 0;
+
 	for (uint32_t i = 0; i < z->nitem; ++i)
 		if (z->item[i].vb && z->item[i].inst < z->nworld)
 			ntri += z->item[i].count;
 	if (!ntri)
 		return;
 	const VkBufferUsageFlags SB = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-	RtBuf pos, scratch;
-	memset(&pos, 0, sizeof pos), memset(&scratch, 0, sizeof scratch);
+
 	if (rt_buffer_ex(
-		    &pos, (VkDeviceSize)ntri * 36,
+		    &g_gi_pend.pos, (VkDeviceSize)ntri * 36,
 		    SB | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
 		    0, 1) < 0 ||
-	    rt_buffer_ex(&g_gi.attr, (VkDeviceSize)ntri * 8, SB, 0, 1) < 0) {
-		rt_free(&pos), gi_drop();
+	    rt_buffer_ex(&g_gi_pend.attr, (VkDeviceSize)ntri * 8, SB, 0, 1) <
+		    0) {
+		gi_pend_drop();
 		return;
 	}
 	flush_pass();
@@ -10594,15 +11142,17 @@ void gfx_gi_zone(const GfxGiZone *z)
 	VkCommandBuffer cb = g_cb;
 	/* The triangles, one item at a time */
 	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gi.flatten);
-	VkDescriptorBufferInfo pbi = { pos.b, 0, VK_WHOLE_SIZE },
-			       abi = { g_gi.attr.b, 0, VK_WHOLE_SIZE };
+	VkDescriptorBufferInfo pbi = { g_gi_pend.pos.b, 0, VK_WHOLE_SIZE },
+			       abi = { g_gi_pend.attr.b, 0, VK_WHOLE_SIZE };
 	struct {
 		float world[16], inv[16];
 		uint32_t first, count, prim, tri, flags, level, pad[2];
 	} fi;
 	uint32_t at = 0;
+
 	for (uint32_t i = 0; i < z->nitem; ++i) {
 		const GfxWorldItem *it = &z->item[i];
+
 		if (!it->vb || it->inst >= z->nworld)
 			continue;
 		memcpy(fi.world, z->world + 16 * (size_t)it->inst, 64);
@@ -10622,6 +11172,7 @@ void gfx_gi_zone(const GfxGiZone *z)
 			 * is there
 			 */
 			uint32_t lv = 0, w = t->w < t->h ? t->w : t->h;
+
 			while (w > 8 && lv + 1 < t->levels)
 				w >>= 1, ++lv;
 			fi.level =
@@ -10632,12 +11183,13 @@ void gfx_gi_zone(const GfxGiZone *z)
 					0;
 			t->used = g_serial, t->rec = g_cb_index;
 		}
-		VkDescriptorBufferInfo fbi = ring_put(&fi, sizeof fi),
+		VkDescriptorBufferInfo fbi = ring_put(&fi, sizeof(fi)),
 				       vbi = { it->vb->b, 0, VK_WHOLE_SIZE };
 		VkDescriptorImageInfo ti = { g_gi.rep,
 					     t ? t->view : g_dummy2d->view,
 					     VK_IMAGE_LAYOUT_GENERAL };
 		VkWriteDescriptorSet w[5];
+
 		desc_write(&w[0], GB_VB, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			   &vbi, NULL);
 		desc_write(&w[1], GB_TX,
@@ -10655,13 +11207,17 @@ void gfx_gi_zone(const GfxGiZone *z)
 		at += it->count;
 	}
 	full_barrier(cb);
-	/*
-	 * One structure over them (compacted, as on Metal) and one instance of
-	 * it
-	 */
+	VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+
+	qi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+	qi.queryCount = 1;
+	if (vkCreateQueryPool(g_dev, &qi, NULL, &g_gi_pend.csize_pool) !=
+	    VK_SUCCESS)
+		g_gi_pend.csize_pool = VK_NULL_HANDLE;
 	VkAccelerationStructureGeometryKHR g = {
 		VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR
 	};
+
 	g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
 	g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
 	VkAccelerationStructureGeometryTrianglesDataKHR *td =
@@ -10669,154 +11225,124 @@ void gfx_gi_zone(const GfxGiZone *z)
 	td->sType =
 		VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
 	td->vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-	td->vertexData.deviceAddress = pos.addr;
+	td->vertexData.deviceAddress = g_gi_pend.pos.addr;
 	td->vertexStride = 12;
 	td->maxVertex = 3 * ntri - 1;
 	td->indexType = VK_INDEX_TYPE_NONE_KHR;
 	VkAccelerationStructureBuildGeometryInfoKHR bl = {
 		VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
 	};
+
 	bl.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 	bl.flags =
 		VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
-		(g_gi.csize ?
+		(g_gi_pend.csize_pool ?
 			 VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR :
 			 0);
 	bl.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-	bl.geometryCount = 1, bl.pGeometries = &g;
+	bl.geometryCount = 1;
+	bl.pGeometries = &g;
 	VkAccelerationStructureBuildSizesInfoKHR sz = {
 		VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
 	};
+
 	vkGetAccelerationStructureBuildSizesKHR(
 		g_dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bl,
 		&ntri, &sz);
 	VkDeviceSize al = g_ray.scratch_align;
-	if (!rt_structure_ex(
-		    &g_gi.blas, &g_gi.blas_buf, sz.accelerationStructureSize,
-		    VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, 1) ||
-	    rt_buffer_ex(&scratch, sz.buildScratchSize + al, SB, 0, 1) < 0) {
+
+	if (!rt_structure_ex(&g_gi_pend.blas, &g_gi_pend.blas_buf,
+			     sz.accelerationStructureSize,
+			     VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+			     1) ||
+	    rt_buffer_ex(&g_gi_pend.scratch, sz.buildScratchSize + al, SB, 0,
+			 1) < 0) {
 		fprintf(stderr,
 			"[recomp] gfx: scene bounce light: no room for the zone's structure (%u triangles)\n",
 			ntri);
-		rt_free(&pos), rt_free(&scratch), gi_drop();
+		gi_pend_drop();
 		return;
 	}
-	bl.dstAccelerationStructure = g_gi.blas;
-	bl.scratchData.deviceAddress = (scratch.addr + al - 1) / al * al;
+	bl.dstAccelerationStructure = g_gi_pend.blas;
+	bl.scratchData.deviceAddress =
+		(g_gi_pend.scratch.addr + al - 1) / al * al;
 	VkAccelerationStructureBuildRangeInfoKHR br = { ntri, 0, 0, 0 };
 	const VkAccelerationStructureBuildRangeInfoKHR *brp = &br;
+
 	vkCmdBuildAccelerationStructuresKHR(cb, 1, &bl, &brp);
 	full_barrier(cb);
-	if (g_gi.csize) {
-		vkCmdResetQueryPool(cb, g_gi.csize, 0, 1);
+	if (g_gi_pend.csize_pool) {
+		vkCmdResetQueryPool(cb, g_gi_pend.csize_pool, 0, 1);
 		vkCmdWriteAccelerationStructuresPropertiesKHR(
-			cb, 1, &g_gi.blas,
+			cb, 1, &g_gi_pend.blas,
 			VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
-			g_gi.csize, 0);
+			g_gi_pend.csize_pool, 0);
 	}
 	g_dirty = 1;
-	uint64_t t1 = gfx_now_ns();
-	/*
-	 * Once a zone, while it loads. The corners and scratch are freed after,
-	 * and the compacted size is read.
-	 */
-	submit(1);
-	uint64_t t2 = gfx_now_ns();
-	rt_free(&pos), rt_free(&scratch);
-	VkDeviceSize full = g_gi.blas_buf.size, csize = 0;
-	if (g_gi.csize)
-		vkGetQueryPoolResults(g_dev, g_gi.csize, 0, 1, sizeof csize,
-				      &csize, sizeof csize,
-				      VK_QUERY_RESULT_64_BIT |
-					      VK_QUERY_RESULT_WAIT_BIT);
-	cb = cmd();
-	gpu_sync();
-	if (csize && csize < full) {
-		VkAccelerationStructureKHR small = VK_NULL_HANDLE;
-		RtBuf sbuf;
-		memset(&sbuf, 0, sizeof sbuf);
-		if (rt_structure_ex(
-			    &small, &sbuf, csize,
-			    VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-			    1)) {
-			VkCopyAccelerationStructureInfoKHR ci = {
-				VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR
-			};
-			ci.src = g_gi.blas, ci.dst = small,
-			ci.mode =
-				VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
-			vkCmdCopyAccelerationStructureKHR(cb, &ci);
-			full_barrier(cb);
-			trash(3, (uint64_t)(uintptr_t)g_gi.blas,
-			      VK_NULL_HANDLE),
-				rt_free(&g_gi.blas_buf);
-			g_gi.blas = small, g_gi.blas_buf = sbuf;
-		} else
-			rt_free(&sbuf);
-	}
-	if (rt_buffer_ex(
-		    &g_gi.inst, sizeof(VkAccelerationStructureInstanceKHR),
-		    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-		    1, 1) < 0) {
-		gi_drop();
+	submit(0);
+	g_gi_pend.wait_val = g_submits;
+	g_gi_pend.nitem = z->nitem;
+	g_gi_pend.ntri = ntri;
+	g_gi_pend.full = g_gi_pend.blas_buf.size;
+	g_gi_pend.t0 = t0;
+	g_gi_pend.cpu_ms = (double)(gfx_now_ns() - t0) / 1e6;
+	g_gi_pend.active = 1;
+	if (!(gi_off() & GI_ZONE_WAIT))
 		return;
-	}
-	tlas_instance((VkAccelerationStructureInstanceKHR *)g_gi.inst.p,
-		      g_gi.blas, 0, 0xFF);
-	VkAccelerationStructureGeometryKHR tg;
-	VkAccelerationStructureBuildGeometryInfoKHR tl;
-	tlas_info(&tg, &tl, g_gi.inst.addr);
-	uint32_t one = 1;
-	VkAccelerationStructureBuildSizesInfoKHR tsz = {
-		VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
-	};
-	vkGetAccelerationStructureBuildSizesKHR(
-		g_dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tl,
-		&one, &tsz);
-	if (!rt_structure_ex(&g_gi.tlas, &g_gi.tlas_buf,
-			     tsz.accelerationStructureSize,
-			     VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, 1) ||
-	    rt_buffer_ex(&scratch, tsz.buildScratchSize + al, SB, 0, 1) < 0) {
-		rt_free(&scratch), gi_drop();
-		return;
-	}
-	tl.dstAccelerationStructure = g_gi.tlas;
-	tl.scratchData.deviceAddress = (scratch.addr + al - 1) / al * al;
-	VkAccelerationStructureBuildRangeInfoKHR tr = { 1, 0, 0, 0 };
-	const VkAccelerationStructureBuildRangeInfoKHR *trp = &tr;
-	vkCmdBuildAccelerationStructuresKHR(cb, 1, &tl, &trp);
-	full_barrier(cb);
-	rt_free(&scratch); /* (let go once the GPU is past this frame) */
-	g_dirty = 1;
-	g_gi.ntri = ntri;
-	fprintf(stderr,
-		"[recomp] gfx: scene bounce light: the zone's structure: %u items, %u triangles, %.1f MB (%.1f MB before "
-		"compaction) + %.1f MB the triangles' colours and normals, %.1f ms recorded, %.1f ms to the build's end (with the "
-		"frame's work before it), %.1f ms in all\n",
-		z->nitem, ntri, (double)g_gi.blas_buf.size / 1048576.0,
-		(double)full / 1048576.0, (double)ntri * 8.0 / 1048576.0,
-		(double)(t1 - t0) / 1e6, (double)(t2 - t0) / 1e6,
-		(double)(gfx_now_ns() - t0) / 1e6);
+	wait_value(g_gi_pend.wait_val);
+	gi_zone_built(1);
 }
 
 /*
- * The grid at each quality (1 low, 2 high): cells each way, world units between
- * them, rays per probe, 1 in how many traced a frame, hysteresis
+ * Grid for quality q: cells each way, world units between probes, rays per
+ * probe, 1 in how many traced per frame, hysteresis. Hysteresis scales with
+ * scene_gi_rate so light responds in the same wall time at every rate.
  */
-typedef struct GiPreset {
-	int32_t d[3];
-	float sp;
-	uint32_t rays, stride;
-	float hyst;
-} GiPreset;
-static const GiPreset GI_PRESETS[2] = { { { 24, 8, 24 }, 4.0f, 32, 16, 0.85f },
-					{ { 32, 12, 32 }, 3.0f, 64, 12, 0.9f } };
+static void gi_preset(uint32_t q, int32_t d[3], float *sp, uint32_t *rays,
+		      uint32_t *stride, float *hyst)
+{
+	uint32_t base;
+
+	if (q >= 2) {
+		d[0] = 32;
+		d[1] = 12;
+		d[2] = 32;
+		*sp = 3.0f;
+		*rays = 64;
+		*stride = 12;
+		*hyst = 0.9f;
+	} else {
+		d[0] = 24;
+		d[1] = 8;
+		d[2] = 24;
+		*sp = 4.0f;
+		*rays = 32;
+		*stride = 16;
+		*hyst = 0.85f;
+	}
+	base = *stride;
+	if (g_fxs.scene_gi_rate >= 1.0f)
+		*stride = g_fxs.scene_gi_rate > 64.0f ?
+				  64 :
+				  (uint32_t)g_fxs.scene_gi_rate;
+	if (!(gi_off() & GI_FIXED_HYST))
+		*hyst = powf(*hyst, (float)*stride / (float)base);
+}
 
 static void gi_probes_free(void)
 {
 	gfx_tex_destroy(g_gi.irr), gfx_tex_destroy(g_gi.dis);
 	g_gi.irr = g_gi.dis = NULL;
-	rt_free(&g_gi.ps), rt_free(&g_gi.pc), rt_free(&g_gi.rb);
+	rt_free(&g_gi.ps), rt_free(&g_gi.pc), rt_free(&g_gi.rb),
+		rt_free(&g_gi.nl);
+	if (g_gi.nl_host) {
+		trash(2, (uint64_t)(uintptr_t)g_gi.nl_host, g_gi.nl_host_m);
+		g_gi.nl_host = VK_NULL_HANDLE;
+		g_gi.nl_host_m = VK_NULL_HANDLE;
+		g_gi.nl_host_p = NULL;
+	}
+	memset(g_gi.nl_host_valid, 0, sizeof(g_gi.nl_host_valid));
+	g_gi.nl_last = 0;
 }
 
 static int gi_probes_make(uint32_t q);
@@ -10824,17 +11350,20 @@ static int gi_probes_make(uint32_t q);
 /*
  * Makes the probes at quality q, or the next lower one that works. High's
  * distance atlas is 6144 across, past some GPUs' limit. A quality that failed
- * is not tried again. Returns g_gi.quality.
+ * is not tried again.
  */
 static int gi_probes(uint32_t q)
 {
+	int32_t d[3];
+	float sp, hyst;
+	uint32_t rays, stride;
+
 	for (; q >= 1; --q) {
-		if (g_gi.irr && g_gi.quality == q)
+		gi_preset(q, d, &sp, &rays, &stride, &hyst);
+		if (g_gi.irr && g_gi.quality == q && g_gi.stride == stride)
 			return 1;
-		int over = q >= 2 &&
-			   (uint32_t)(GI_PRESETS[1].d[0] * GI_PRESETS[1].d[1]) *
-					   (GI_DIS + 2) >
-				   g_props.limits.maxImageDimension2D;
+		int over = q >= 2 && (uint32_t)(d[0] * d[1]) * (GI_DIS + 2) >
+					     g_props.limits.maxImageDimension2D;
 		if (!over && !(g_gi.failed & (1u << q)) && gi_probes_make(q))
 			return 1;
 	}
@@ -10847,22 +11376,34 @@ static int gi_probes(uint32_t q)
  */
 static int gi_probes_make(uint32_t q)
 {
+	int32_t d[3];
+	float sp, hyst;
+	uint32_t rays, stride;
+
 	gi_probes_free();
-	const int32_t *d = GI_PRESETS[q >= 2].d;
-	uint32_t rays = GI_PRESETS[q >= 2].rays,
-		 stride = GI_PRESETS[q >= 2].stride;
-	float sp = GI_PRESETS[q >= 2].sp;
-	uint32_t np = (uint32_t)(d[0] * d[1] * d[2]),
-		 slots = (np + stride - 1) / stride;
+	gi_preset(q, d, &sp, &rays, &stride, &hyst);
+	uint32_t np = (uint32_t)(d[0] * d[1] * d[2]);
+	/* the new-probe pass traces up to twice the round robin's share */
+	uint32_t nrb = 2 * ((np + stride - 1) / stride);
+
 	g_gi.irr = gi_image((uint32_t)(d[0] * d[1]) * (GI_IRR + 2),
 			    (uint32_t)d[2] * (GI_IRR + 2), 0);
 	g_gi.dis = gi_image((uint32_t)(d[0] * d[1]) * (GI_DIS + 2),
 			    (uint32_t)d[2] * (GI_DIS + 2), 0);
 	const VkBufferUsageFlags SB = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 				      VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	const VkBufferUsageFlags NLU = SB |
+				       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+				       VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+
 	if (!g_gi.irr || !g_gi.dis || rt_buffer(&g_gi.ps, np * 4, SB, 0) < 0 ||
 	    rt_buffer(&g_gi.pc, np * 16, SB, 0) < 0 ||
-	    rt_buffer(&g_gi.rb, (VkDeviceSize)slots * rays * 16, SB, 0) < 0) {
+	    rt_buffer(&g_gi.rb, (VkDeviceSize)nrb * rays * 16, SB, 0) < 0 ||
+	    rt_buffer(&g_gi.nl, (VkDeviceSize)(GI_NL_LIST + np) * 4, NLU, 0) <
+		    0 ||
+	    !host_buffer((VkDeviceSize)FRAMES * 4,
+			 VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1, &g_gi.nl_host,
+			 &g_gi.nl_host_m, &g_gi.nl_host_p)) {
 		gi_probes_free();
 		g_gi.failed |= 1u << q;
 		fprintf(stderr,
@@ -10870,7 +11411,12 @@ static int gi_probes_make(uint32_t q)
 			q);
 		return 0;
 	}
-	g_gi.quality = q, g_gi.updated = 0, g_gi.phase = 0, g_gi.clear = 1;
+	g_gi.quality = q;
+	g_gi.stride = stride;
+	g_gi.updated = 0;
+	g_gi.phase = 0;
+	g_gi.clear = 1;
+	g_gi.warm = 1;
 	fprintf(stderr,
 		"[recomp] gfx: scene bounce light: %dx%dx%d probes %.1f apart, %u rays, 1 in %u a frame, %.1f MB\n",
 		d[0], d[1], d[2], (double)sp, rays, stride,
@@ -10878,7 +11424,7 @@ static int gi_probes_make(uint32_t q)
 				 8 +
 			 (d[0] * d[1] * (GI_DIS + 2)) * (d[2] * (GI_DIS + 2)) *
 				 8 +
-			 np * 20 + slots * rays * 16) /
+			 np * 24 + nrb * rays * 16) /
 			1048576.0);
 	return 1;
 }
@@ -10911,26 +11457,169 @@ static void gi_rotation(float *m)
 	m[15] = 1.0f;
 }
 
+/*
+ * Passes over every probe when starting over (new zone, new grid, or large
+ * camera jump). Each pass adds a bounce; only the last counts as an update.
+ */
+#define GI_WARM 4
+/* Frames without an update after which probes are too old to blend into. */
+#define GI_GAP 30
+
+static void gi_nl_read(uint32_t slot)
+{
+	if (!g_gi.nl_host_valid[slot])
+		return;
+	g_gi.nl_host_valid[slot] = 0;
+	if (!g_gi.nl_host_p)
+		return;
+	vmaInvalidateAllocation(g_vma, g_gi.nl_host_m, (VkDeviceSize)slot * 4,
+				4);
+	g_gi.nl_last = ((const uint32_t *)g_gi.nl_host_p)[slot];
+}
+
+/*
+ * Sets g_gi.warm on a large grid jump (half a dimension, or a quarter when
+ * backlog exceeds two frames of new-probe budget) or after GI_GAP idle frames.
+ */
+static void gi_need_warm(const int32_t *base, const int32_t d[3],
+			 uint32_t stride)
+{
+	uint32_t np = (uint32_t)(d[0] * d[1] * d[2]);
+	uint32_t slots = (np + stride - 1) / stride, kept = 1;
+	int quarter = 0;
+
+	for (int a = 0; a < 3; ++a) {
+		int64_t diff = (int64_t)base[a] - (int64_t)g_gi.last[a];
+		uint64_t s = (uint64_t)(diff < 0 ? -diff : diff);
+		uint64_t da = (uint64_t)d[a];
+
+		if (s * 2 >= da)
+			g_gi.warm = 1;
+		quarter |= s * 4 >= da;
+		kept *= s < da ? (uint32_t)(da - s) : 0;
+	}
+	if (quarter && !(gi_off() & GI_NO_NEW_FIRST)) {
+		uint32_t left = g_gi.nl_last;
+
+		left = left > 2 * slots ? left - 2 * slots : 0;
+		if (np - kept + left > 4 * slots)
+			g_gi.warm = 1;
+	}
+	if (g_gi.updated && g_gi.updated + GI_GAP < g_serial &&
+	    !(gi_off() & GI_NO_GAP_WARM)) {
+		g_gi.warm = 1;
+		g_gi.clear = 1;
+	}
+}
+
+struct gi_pass_desc {
+	VkDescriptorBufferInfo ps, attr, lt, rb, sh, x, nl;
+	VkDescriptorImageInfo ir, ds, zm;
+};
+
+/*
+ * One GI update of phase u->n[2] (list == 0) or of the new-probe list
+ * (list == 1): trace rays, then blend distance and irradiance maps.
+ */
+static void gi_update(VkCommandBuffer cb, const GiU *u, uint32_t slots,
+		      int list, const struct gi_pass_desc *pd)
+{
+	VkDescriptorBufferInfo ubi = ring_put(u, sizeof(*u));
+	VkWriteDescriptorSetAccelerationStructureKHR wa;
+	VkWriteDescriptorSet w[GB_COUNT];
+	uint32_t nw = 0;
+
+	desc_write(&w[nw++], GB_GU, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ubi,
+		   NULL);
+	desc_write(&w[nw++], GB_PS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &pd->ps,
+		   NULL);
+	desc_write(&w[nw++], GB_ATTR, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		   &pd->attr, NULL);
+	desc_write(&w[nw++], GB_LT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &pd->lt,
+		   NULL);
+	desc_write(&w[nw++], GB_RB, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &pd->rb,
+		   NULL);
+	as_write(&w[nw++], GB_AS, &wa, &g_gi.tlas);
+	desc_write(&w[nw++], GB_SH, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &pd->sh,
+		   NULL);
+	desc_write(&w[nw++], GB_IR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		   NULL, &pd->ir);
+	desc_write(&w[nw++], GB_DS, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		   NULL, &pd->ds);
+	desc_write(&w[nw++], GB_ZM, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		   NULL, &pd->zm);
+	if (list)
+		desc_write(&w[nw++], GB_NL, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			   &pd->nl, NULL);
+	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+			  list ? g_gi.trace_new : g_gi.trace);
+	gi_push(cb, w, nw);
+	if (list)
+		vkCmdDispatchIndirect(cb, g_gi.nl.b,
+				      (VkDeviceSize)GI_NL_TRACE * 4);
+	else
+		vkCmdDispatch(cb, (u->n[0] + 63) / 64, slots, 1);
+	full_barrier(cb);
+	/* Irradiance last: marks probes traced and bumps their update count. */
+	VkDescriptorImageInfo mi[2] = {
+		{ VK_NULL_HANDLE, g_gi.dis->view, VK_IMAGE_LAYOUT_GENERAL },
+		{ VK_NULL_HANDLE, g_gi.irr->view, VK_IMAGE_LAYOUT_GENERAL },
+	};
+	VkPipeline bp[2] = { list ? g_gi.bdis_new : g_gi.bdis,
+			     list ? g_gi.birr_new : g_gi.birr };
+
+	for (int k = 0; k < 2; ++k) {
+		nw = 0;
+		desc_write(&w[nw++], GB_GU, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			   &ubi, NULL);
+		desc_write(&w[nw++], GB_PS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			   &pd->ps, NULL);
+		desc_write(&w[nw++], GB_RB, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			   &pd->rb, NULL);
+		desc_write(&w[nw++], GB_X, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			   &pd->x, NULL);
+		desc_write(&w[nw++], GB_IMG, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+			   NULL, &mi[k]);
+		if (list)
+			desc_write(&w[nw++], GB_NL,
+				   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &pd->nl,
+				   NULL);
+		vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, bp[k]);
+		gi_push(cb, w, nw);
+		if (list)
+			vkCmdDispatchIndirect(cb, g_gi.nl.b,
+					      (VkDeviceSize)GI_NL_MAPS * 4);
+		else
+			vkCmdDispatch(cb, slots, 1, 1);
+		full_barrier(cb);
+	}
+}
+
 void gfx_gi_frame(const GfxGiFrame *f)
 {
 	g_gi.on = 0;
+	if (g_dev)
+		gi_zone_poll();
 	if (!g_dev || !f || f->strength <= 0.0f || !g_gi.tlas || !gi_init())
 		return;
 	uint32_t q = f->quality >= 2 ? 2 : 1;
+
 	g_gi.u.org[0] = f->quality >= 3 ? 1.0f : 0.0f;
 	if (!gi_probes(q))
 		return;
 	GiU *u = &g_gi.u;
-	const GiPreset *gp =
-		&GI_PRESETS[g_gi.quality >= 2]; /* (what gi_probes made) */
-	const int32_t *d = gp->d;
-	float sp = gp->sp, hyst = gp->hyst;
-	uint32_t rays = gp->rays, stride = gp->stride;
+	int32_t d[3];
+	float sp, hyst;
+	uint32_t rays, stride;
+
+	gi_preset(g_gi.quality, d, &sp, &rays, &stride, &hyst);
+	u->org[2] = 0.0f;
 	u->org[3] = sp;
 	for (int a = 0; a < 3; ++a)
 		u->dims[a] = d[a],
 		u->base[a] = (int32_t)floorf(f->cam[a] / sp + 0.5f) - d[a] / 2;
 	u->base[3] = 1, u->dims[3] = d[0] * d[1] * d[2];
+	gi_need_warm(u->base, d, stride);
 	u->k[0] = f->strength, u->k[1] = f->sky, u->k[2] = f->debug,
 	u->k[3] = 0.25f * sp;
 	u->inv[0] = 1.0f / (float)(d[0] * d[1] * (GI_IRR + 2)),
@@ -10947,8 +11636,10 @@ void gfx_gi_frame(const GfxGiFrame *f)
 		 * if present (one read), else a ray
 		 */
 		int zl = g_shd.on && g_shd.zmap;
+
 		u->org[1] = zl ? 1.0f : 0.0f;
 		uint32_t nl = f->nlight < 64 ? f->nlight : 64;
+
 		u->n[0] = rays, u->n[1] = stride, u->n[2] = g_gi.phase,
 		u->n[3] = nl;
 		memcpy(u->sun_dir, f->sun_dir, 16),
@@ -10959,7 +11650,12 @@ void gfx_gi_frame(const GfxGiFrame *f)
 		gi_rotation(u->rot);
 		g_gi.phase = (g_gi.phase + 1) % stride;
 		g_gi.updated = g_serial;
+		memcpy(g_gi.last, u->base, sizeof(g_gi.last));
+		int warm = g_gi.warm;
+
+		g_gi.warm = 0;
 		static uint32_t told;
+
 		if (++told % 2000 == 1)
 			fprintf(stderr,
 				"[recomp] gfx: scene bounce light: grid at (%d, %d, %d), %u lamps, sun %.2f %.2f %.2f, second %.2f %.2f %.2f, "
@@ -10973,104 +11669,124 @@ void gfx_gi_frame(const GfxGiFrame *f)
 				u->sun2_col[2] * u->sun2_dir[3], u->amb[0],
 				u->amb[1], u->amb[2],
 				zl ? "read" : "not there");
-		uint32_t np = (uint32_t)u->dims[3],
-			 slots = (np + stride - 1) / stride;
+		uint32_t np = (uint32_t)u->dims[3];
+		uint32_t slots = (np + stride - 1) / stride;
+		uint32_t X[4] = { 0 };
+
+		X[0] = (gi_off() & GI_NO_FAST_BLEND) ? 0u : 1u;
+		if (!warm && !(gi_off() & GI_NO_NEW_FIRST))
+			X[1] = 2 * slots;
+		X[2] = (rays + 63) / 64;
 		VkBuffer buf;
 		VkDeviceSize off;
 		GfxWorldLight none;
-		memset(&none, 0, sizeof none);
+
+		memset(&none, 0, sizeof(none));
 		size_t lsz = (nl ? nl : 1) * sizeof(GfxWorldLight);
-		VkDescriptorBufferInfo lbi =
-			ring_put(nl ? f->light : &none, lsz);
-		VkDescriptorBufferInfo ubi = ring_put(u, sizeof *u);
-		VkDescriptorBufferInfo sbi;
-		if (!shadow_uniforms(&sbi)) {
-			memset(ring(sizeof g_shd.u, RING_ALIGN, &buf, &off), 0,
-			       sizeof g_shd.u);
-			sbi = (VkDescriptorBufferInfo){ buf, off,
-							sizeof g_shd.u };
+		struct gi_pass_desc pd;
+
+		pd.ps = (VkDescriptorBufferInfo){ g_gi.ps.b, 0, VK_WHOLE_SIZE };
+		pd.attr = (VkDescriptorBufferInfo){ g_gi.attr.b, 0,
+						    VK_WHOLE_SIZE };
+		pd.lt = ring_put(nl ? f->light : &none, lsz);
+		pd.rb = (VkDescriptorBufferInfo){ g_gi.rb.b, 0, VK_WHOLE_SIZE };
+		pd.x = ring_put(X, sizeof(X));
+		pd.nl = (VkDescriptorBufferInfo){ g_gi.nl.b, 0, VK_WHOLE_SIZE };
+		if (!shadow_uniforms(&pd.sh)) {
+			memset(ring(sizeof(g_shd.u), RING_ALIGN, &buf, &off), 0,
+			       sizeof(g_shd.u));
+			pd.sh = (VkDescriptorBufferInfo){ buf, off,
+							  sizeof(g_shd.u) };
 		}
+		GfxTex *zm = zl ? g_shd.zmap : g_gi.nozm;
+
+		pd.ir = (VkDescriptorImageInfo){ g_lin_samp, g_gi.irr->view,
+						 VK_IMAGE_LAYOUT_GENERAL };
+		pd.ds = (VkDescriptorImageInfo){ g_lin_samp, g_gi.dis->view,
+						 VK_IMAGE_LAYOUT_GENERAL };
+		pd.zm = (VkDescriptorImageInfo){ g_near_samp, zm->view,
+						 VK_IMAGE_LAYOUT_GENERAL };
+		VkDescriptorBufferInfo ubi = ring_put(u, sizeof(*u));
+		VkDescriptorBufferInfo pcbi = { g_gi.pc.b, 0, VK_WHOLE_SIZE };
+
 		flush_pass();
 		gpu_sync();
 		VkCommandBuffer cb = g_cb;
+
 		if (g_gi.clear) {
 			vkCmdFillBuffer(cb, g_gi.ps.b, 0, VK_WHOLE_SIZE, 0);
 			vkCmdFillBuffer(cb, g_gi.pc.b, 0, VK_WHOLE_SIZE, 0);
+			vkCmdFillBuffer(cb, g_gi.nl.b, 0, 64, 0);
 			full_barrier(cb);
 			g_gi.clear = 0;
 		}
 		int ts = ts_begin(cb, GFX_PASS_GI);
-		VkDescriptorBufferInfo psbi = { g_gi.ps.b, 0, VK_WHOLE_SIZE },
-				       pcbi = { g_gi.pc.b, 0, VK_WHOLE_SIZE };
-		VkDescriptorBufferInfo abi = { g_gi.attr.b, 0, VK_WHOLE_SIZE },
-				       rbi = { g_gi.rb.b, 0, VK_WHOLE_SIZE };
-		GfxTex *zm = zl ? g_shd.zmap : g_gi.nozm;
-		VkDescriptorImageInfo iri = { g_lin_samp, g_gi.irr->view,
-					      VK_IMAGE_LAYOUT_GENERAL };
-		VkDescriptorImageInfo dsi = { g_lin_samp, g_gi.dis->view,
-					      VK_IMAGE_LAYOUT_GENERAL };
-		VkDescriptorImageInfo zmi = { g_near_samp, zm->view,
-					      VK_IMAGE_LAYOUT_GENERAL };
-		VkWriteDescriptorSetAccelerationStructureKHR wa;
-		VkWriteDescriptorSet w[GB_COUNT];
-		/* The cells new to the grid */
+		VkWriteDescriptorSet w[4];
+
+		/* Scroll new cells and append untraced probes to NL. */
 		desc_write(&w[0], GB_GU, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 			   &ubi, NULL);
 		desc_write(&w[1], GB_PS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			   &psbi, NULL);
+			   &pd.ps, NULL);
 		desc_write(&w[2], GB_PC, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			   &pcbi, NULL);
+		desc_write(&w[3], GB_NL, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			   &pd.nl, NULL);
 		vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
 				  g_gi.scroll);
-		gi_push(cb, w, 3);
+		gi_push(cb, w, 4);
 		vkCmdDispatch(cb, (np + 63) / 64, 1, 1);
 		full_barrier(cb);
-		/* The rays */
-		desc_write(&w[2], GB_ATTR, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			   &abi, NULL);
-		desc_write(&w[3], GB_LT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			   &lbi, NULL);
-		desc_write(&w[4], GB_RB, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			   &rbi, NULL);
-		as_write(&w[5], GB_AS, &wa, &g_gi.tlas);
-		desc_write(&w[6], GB_SH, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			   &sbi, NULL);
-		desc_write(&w[7], GB_IR,
-			   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NULL,
-			   &iri);
-		desc_write(&w[8], GB_DS,
-			   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NULL,
-			   &dsi);
-		desc_write(&w[9], GB_ZM,
-			   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NULL,
-			   &zmi);
+		/* Build indirect dispatch args from NL[0] and reset NL[0]. */
+		desc_write(&w[0], GB_X, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			   &pd.x, NULL);
+		desc_write(&w[1], GB_NL, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			   &pd.nl, NULL);
 		vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-				  g_gi.trace);
-		gi_push(cb, w, 10);
-		vkCmdDispatch(cb, (rays + 63) / 64, slots, 1);
+				  g_gi.args);
+		gi_push(cb, w, 2);
+		vkCmdDispatch(cb, 1, 1, 1);
 		full_barrier(cb);
-		/*
-		 * The maps, distances first, because the irradiance pass marks
-		 * the probes traced
-		 */
-		VkDescriptorImageInfo mi[2] = {
-			{ VK_NULL_HANDLE, g_gi.dis->view,
-			  VK_IMAGE_LAYOUT_GENERAL },
-			{ VK_NULL_HANDLE, g_gi.irr->view,
-			  VK_IMAGE_LAYOUT_GENERAL }
-		};
-		VkPipeline bp[2] = { g_gi.bdis, g_gi.birr };
-		desc_write(&w[2], GB_RB, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			   &rbi, NULL);
-		for (int k = 0; k < 2; ++k) {
-			desc_write(&w[3], GB_IMG,
-				   VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, NULL,
-				   &mi[k]);
-			vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-					  bp[k]);
-			gi_push(cb, w, 4);
-			vkCmdDispatch(cb, slots, 1, 1);
-			full_barrier(cb);
+		if (warm) {
+			uint32_t ph = u->n[2];
+
+			memset(g_gi.nl_host_valid, 0,
+			       sizeof(g_gi.nl_host_valid));
+			g_gi.nl_last = 0;
+			for (int p = 0; p < GI_WARM; ++p) {
+				u->org[2] = p < GI_WARM - 1 ? 1.0f : 0.0f;
+				for (uint32_t k = 0; k < stride; ++k) {
+					u->n[2] = k;
+					gi_update(cb, u, slots, 0, &pd);
+				}
+				gi_rotation(u->rot);
+			}
+			u->org[2] = 0.0f;
+			u->n[2] = ph;
+			fprintf(stderr,
+				"[recomp] gfx: scene bounce light: traced every probe %d times\n",
+				GI_WARM);
+		} else {
+			if (g_gi.nl_host) {
+				VkBufferCopy cp = { 4,
+						    (VkDeviceSize)g_frame * 4,
+						    4 };
+				VkMemoryBarrier m = { 0 };
+
+				m.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				vkCmdCopyBuffer(cb, g_gi.nl.b, g_gi.nl_host, 1,
+						&cp);
+				m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				m.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+				vkCmdPipelineBarrier(
+					cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &m, 0,
+					NULL, 0, NULL);
+				g_gi.nl_host_valid[g_frame] = 1;
+			}
+			if (X[1])
+				gi_update(cb, u, slots, 1, &pd);
+			gi_update(cb, u, slots, 0, &pd);
 		}
 		ts_end(cb, ts);
 		g_gi.irr->used = g_gi.dis->used = zm->used = g_serial;
@@ -12391,6 +13107,29 @@ static VkPipeline fmt_build(VkFormat f, int which)
 			fprintf(stderr, "[recomp] gfx: lamp glows failed\n");
 		return p;
 	}
+	case FP_VEIL: {
+		static const char src[] =
+			"#ifdef GFX_VS\n"
+			"void main() {\n"
+			"  vec2 p = vec2(float((gl_VertexIndex << 1) & 2),\n"
+			"                float(gl_VertexIndex & 2));\n"
+			"  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+			"}\n"
+			"#else\n"
+			"layout(push_constant) uniform PC { float k; };\n"
+			"layout(location = 0) out vec4 o;\n"
+			"void main() { o = vec4(0.0, 0.0, 0.0, 1.0 - k); }\n"
+			"#endif\n";
+		static VkShaderModule vs;
+
+		if (!vs)
+			vs = compile_glsl(src, 0);
+		VkPipeline p = fs_pipeline(vs, "", src, g_util_layout, f, 3,
+					   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		if (!p)
+			fprintf(stderr, "[recomp] gfx: zone-in veil failed\n");
+		return p;
+	}
 	}
 	return VK_NULL_HANDLE;
 }
@@ -13353,6 +14092,47 @@ static int sun_map_timed(const GfxScene *s, const float *L, FxU *u)
 	return r;
 }
 
+/*
+ * The zone-in veil (host/scene.c veil_frame): the finished 3D scene scaled by
+ * scene_veil, 0 black to 1 as drawn, before post effects and the interface.
+ */
+static void scene_veil(GfxTex *color, const GfxScene *s)
+{
+	float k = g_fxs.scene_veil;
+
+	if (!(k < 1.0f))
+		return;
+	VkPipeline p = fmt_pipe(color->vf, FP_VEIL);
+
+	if (!p)
+		return;
+	if (k < 0.0f)
+		k = 0.0f;
+	float vx = (float)s->vp[0], vy = (float)s->vp[1];
+	float vw = (float)s->vp[2], vh = (float)s->vp[3];
+
+	if (vw < 16.0f || vh < 16.0f || vx + vw > color->w ||
+	    vy + vh > color->h) {
+		vx = 0.0f;
+		vy = 0.0f;
+		vw = (float)color->w;
+		vh = (float)color->h;
+	}
+	flush_pass();
+	VkViewport v = { vx, vy, vw, vh, 0.0f, 1.0f };
+	int ts = pass_open(color, 0, 0, VK_ATTACHMENT_LOAD_OP_LOAD, &v, -1);
+	VkCommandBuffer cb = g_cb;
+
+	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+	vkCmdPushConstants(cb, g_util_layout,
+			   VK_SHADER_STAGE_VERTEX_BIT |
+				   VK_SHADER_STAGE_FRAGMENT_BIT,
+			   0, sizeof(k), &k);
+	vkCmdDraw(cb, 3, 1, 0, 0);
+	pass_close(ts);
+	color->scene = 0;
+}
+
 void gfx_scene_done(GfxTex *color, const GfxScene *s)
 {
 	if (!g_dev || !color || color->type != GFX_TEX_2D ||
@@ -13372,6 +14152,7 @@ void gfx_scene_done(GfxTex *color, const GfxScene *s)
 	if (g_fxs.fx != 0.0f)
 		scene_fx(color, s);
 	scene_fog(color, s);
+	scene_veil(color, s);
 	post_effects(color,
 		     s); /* (the lamps' glows among them, ahead of the bloom) */
 	hdr_tone(color, s);
@@ -15206,6 +15987,7 @@ int gfx_init(void *window, int vsync)
 			pthread_detach(t);
 		}
 		prewarm_pipelines();
+		scene_pipes_prewarm();
 	}
 	if (g_surface)
 		swap_create();
