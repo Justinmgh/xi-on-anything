@@ -2227,6 +2227,8 @@ typedef struct PipeEntry {
 struct scene_pipe {
 	_Atomic(void *) state; /* NULL building, PIPE_FAILED, or VkPipeline */
 	uint32_t key[3];
+	uint8_t urgent; /* render-thread only: queued or promoted urgent */
+	uint8_t recorded; /* render-thread only: already in the cache file */
 };
 
 static VkPipeline world_build_key(const uint32_t key[3]);
@@ -2251,6 +2253,7 @@ static pthread_mutex_t g_job_lock = PTHREAD_MUTEX_INITIALIZER,
 		       g_file_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_job_cond = PTHREAD_COND_INITIALIZER;
 static PipeJob *g_jobs, *g_jobs_tail;
+static PipeJob *g_pri_jobs, *g_pri_tail;
 static int g_workers;
 
 void gfx_set_sync_pipelines(int on)
@@ -2665,13 +2668,22 @@ static int scene_pipe_sync(void)
 static void run_job(PipeJob *j)
 {
 	if (j->scene) {
-		VkPipeline p = world_build_key(j->skey);
+		if (!atomic_load(&j->se->state)) {
+			VkPipeline p = world_build_key(j->skey);
+			void *expected = NULL;
+			void *val = p ? (void *)p : PIPE_FAILED;
 
-		atomic_store(&j->se->state, p ? (void *)p : PIPE_FAILED);
-		if (p) {
-			atomic_fetch_add(&g_scene_pipe_count, 1);
-			if (j->record)
-				scene_pipe_record(j->skey);
+			if (atomic_compare_exchange_strong(&j->se->state,
+							   &expected, val)) {
+				if (p) {
+					atomic_fetch_add(&g_scene_pipe_count,
+							 1);
+					if (j->record)
+						scene_pipe_record(j->skey);
+				}
+			} else if (p) {
+				vkDestroyPipeline(g_dev, p, NULL);
+			}
 		}
 		free(j);
 		return;
@@ -2689,13 +2701,22 @@ static void *worker(void *arg)
 {
 	(void)arg;
 	for (;;) {
+		PipeJob *j;
+
 		pthread_mutex_lock(&g_job_lock);
-		while (!g_jobs)
+		while (!g_pri_jobs && !g_jobs)
 			pthread_cond_wait(&g_job_cond, &g_job_lock);
-		PipeJob *j = g_jobs;
-		g_jobs = j->next;
-		if (!g_jobs)
-			g_jobs_tail = NULL;
+		if (g_pri_jobs) {
+			j = g_pri_jobs;
+			g_pri_jobs = j->next;
+			if (!g_pri_jobs)
+				g_pri_tail = NULL;
+		} else {
+			j = g_jobs;
+			g_jobs = j->next;
+			if (!g_jobs)
+				g_jobs_tail = NULL;
+		}
 		pthread_mutex_unlock(&g_job_lock);
 		run_job(j);
 	}
@@ -2732,8 +2753,36 @@ static void queue_job(const PipeKey *k, const uint32_t *vs, uint32_t nvs,
 	pthread_mutex_unlock(&g_job_lock);
 }
 
+/* Moves a pending prewarm scene job ahead of queued background jobs. */
+static void promote_scene_job(struct scene_pipe *se)
+{
+	pthread_mutex_lock(&g_job_lock);
+	PipeJob **pp = &g_jobs, *prev = NULL;
+
+	while (*pp) {
+		PipeJob *j = *pp;
+
+		if (j->scene && j->se == se) {
+			*pp = j->next;
+			if (j == g_jobs_tail)
+				g_jobs_tail = prev;
+			j->next = NULL;
+			if (g_pri_tail)
+				g_pri_tail->next = j;
+			else
+				g_pri_jobs = j;
+			g_pri_tail = j;
+			pthread_cond_signal(&g_job_cond);
+			break;
+		}
+		prev = j;
+		pp = &j->next;
+	}
+	pthread_mutex_unlock(&g_job_lock);
+}
+
 static void queue_scene_job(struct scene_pipe *se, const uint32_t key[3],
-			    int record)
+			    int record, int urgent)
 {
 	PipeJob *j = (PipeJob *)calloc(1, sizeof(*j));
 
@@ -2747,17 +2796,24 @@ static void queue_scene_job(struct scene_pipe *se, const uint32_t key[3],
 	j->skey[2] = key[2];
 	j->se = se;
 	j->record = record;
-	g_prof.pipelines++;
 	if (scene_pipe_sync() || !g_workers) {
 		run_job(j);
 		return;
 	}
 	pthread_mutex_lock(&g_job_lock);
-	if (g_jobs_tail)
-		g_jobs_tail->next = j;
-	else
-		g_jobs = j;
-	g_jobs_tail = j;
+	if (urgent) {
+		if (g_pri_tail)
+			g_pri_tail->next = j;
+		else
+			g_pri_jobs = j;
+		g_pri_tail = j;
+	} else {
+		if (g_jobs_tail)
+			g_jobs_tail->next = j;
+		else
+			g_jobs = j;
+		g_jobs_tail = j;
+	}
 	pthread_cond_signal(&g_job_cond);
 	pthread_mutex_unlock(&g_job_lock);
 }
@@ -7829,15 +7885,45 @@ static VkPipeline world_build_key(const uint32_t key[3])
 			     sizeof(WORLD_DYNAMIC) / sizeof(VkDynamicState), 0);
 }
 
+static int scene_pipe_key_valid(const uint32_t key[3])
+{
+	VkFormat color = (VkFormat)key[1];
+	VkFormat df = (VkFormat)key[2];
+	int has_stencil = (int)((key[0] >> 2) & 1u);
+
+	if (key[0] >> 16)
+		return 0;
+	if (color != VK_FORMAT_B8G8R8A8_UNORM &&
+	    color != VK_FORMAT_R16G16B16A16_SFLOAT)
+		return 0;
+	if (df != VK_FORMAT_UNDEFINED && df != VK_FORMAT_D16_UNORM &&
+	    df != g_depth_format)
+		return 0;
+	if (has_stencil && df != g_depth_format)
+		return 0;
+	return 1;
+}
+
+static void scene_pipe_norm(uint32_t key[3])
+{
+	if (key[0] & 1u)
+		key[0] &= ~((uint32_t)(WK_PIXEL | WK_ATEST) << 3);
+	if (!(key[0] & ((uint32_t)WK_SHADOW << 3)))
+		key[0] &= ~(0x3fu << 10);
+}
+
 static void scene_pipe_record(const uint32_t key[3])
 {
-	if (!g_scene_pipe_file[0])
+	uint32_t k[3] = { key[0], key[1], key[2] };
+
+	scene_pipe_norm(k);
+	if (!g_scene_pipe_file[0] || !scene_pipe_key_valid(k))
 		return;
 	pthread_mutex_lock(&g_file_lock);
 	FILE *f = fopen(g_scene_pipe_file, "ab");
 
 	if (f) {
-		uint32_t rec[4] = { SCENE_PIPE_MAGIC, key[0], key[1], key[2] };
+		uint32_t rec[4] = { SCENE_PIPE_MAGIC, k[0], k[1], k[2] };
 
 		fwrite(rec, 4, 4, f);
 		fclose(f);
@@ -7898,37 +7984,96 @@ static VkPipeline scene_pipe_near(const uint32_t key[3])
 	return best;
 }
 
-static VkPipeline world_pipe(const uint32_t key[3], int record)
+static VkPipeline scene_pipe_build_sync(struct scene_pipe *e,
+					const uint32_t key[3], int record)
+{
+	VkPipeline p = world_build_key(key);
+	void *expected = NULL;
+	void *val = p ? (void *)p : PIPE_FAILED;
+
+	if (atomic_compare_exchange_strong(&e->state, &expected, val)) {
+		if (p) {
+			atomic_fetch_add(&g_scene_pipe_count, 1);
+			if (record) {
+				scene_pipe_record(key);
+				e->recorded = 1;
+			}
+			return p;
+		}
+		return scene_pipe_near(key);
+	}
+	if (p)
+		vkDestroyPipeline(g_dev, p, NULL);
+	if (expected && expected != PIPE_FAILED)
+		return (VkPipeline)expected;
+	return scene_pipe_near(key);
+}
+
+static VkPipeline world_pipe(const uint32_t key[3], int record, int prewarm)
 {
 	struct scene_pipe *e = scene_pipe_find(key);
 
-	if (!e) {
-		if (g_world.npipe == g_world.cappipe) {
-			uint32_t nc = g_world.cappipe ? 2 * g_world.cappipe :
-							64;
-			struct scene_pipe **np = (struct scene_pipe **)realloc(
-				g_world.pipe, nc * sizeof(*np));
-			if (!np)
-				return scene_pipe_near(key);
-			g_world.pipe = np;
-			g_world.cappipe = nc;
+	if (e) {
+		void *st = atomic_load(&e->state);
+
+		if (st) {
+			if (st != PIPE_FAILED)
+				return (VkPipeline)st;
+			return prewarm ? VK_NULL_HANDLE : scene_pipe_near(key);
 		}
-		e = (struct scene_pipe *)calloc(1, sizeof(*e));
-		if (!e)
-			return scene_pipe_near(key);
-		e->key[0] = key[0];
-		e->key[1] = key[1];
-		e->key[2] = key[2];
-		g_world.pipe[g_world.npipe++] = e;
-		queue_scene_job(e, key, record);
+		if (prewarm)
+			return VK_NULL_HANDLE;
+		if (scene_pipe_sync() || !g_workers)
+			return scene_pipe_build_sync(e, key,
+						     record && !e->recorded);
+		VkPipeline near = scene_pipe_near(key);
+
+		if (near) {
+			if (!e->urgent) {
+				e->urgent = 1;
+				promote_scene_job(e);
+			}
+			return near;
+		}
+		return scene_pipe_build_sync(e, key, record && !e->recorded);
 	}
-	return scene_pipe_near(key);
+	if (g_world.npipe == g_world.cappipe) {
+		uint32_t nc = g_world.cappipe ? 2 * g_world.cappipe : 64;
+		struct scene_pipe **np = (struct scene_pipe **)realloc(
+			g_world.pipe, nc * sizeof(*np));
+		if (!np)
+			return prewarm ? VK_NULL_HANDLE : scene_pipe_near(key);
+		g_world.pipe = np;
+		g_world.cappipe = nc;
+	}
+	e = (struct scene_pipe *)calloc(1, sizeof(*e));
+	if (!e)
+		return prewarm ? VK_NULL_HANDLE : scene_pipe_near(key);
+	e->key[0] = key[0];
+	e->key[1] = key[1];
+	e->key[2] = key[2];
+	e->urgent = !prewarm;
+	e->recorded = prewarm ? 1 : 0;
+	g_world.pipe[g_world.npipe++] = e;
+	g_prof.pipelines++;
+	if (!prewarm) {
+		if (scene_pipe_sync() || !g_workers)
+			return scene_pipe_build_sync(e, key, record);
+		VkPipeline near = scene_pipe_near(key);
+
+		if (!near)
+			return scene_pipe_build_sync(e, key, record);
+		queue_scene_job(e, key, record, 1);
+		return near;
+	}
+	queue_scene_job(e, key, record, 0);
+	return VK_NULL_HANDLE;
 }
 
 /*
  * A pipeline into the current targets: the zone's or the characters', with
- * effects k (WK_*), blended or not. Queued in the background on first use;
- * returns the nearest ready fallback while building.
+ * effects k (WK_*), blended or not. Queued at high priority when a ready
+ * subset fallback exists, or built immediately when none does.
  */
 static VkPipeline world_pipeline(int chars, uint32_t k, int blend,
 				 GfxTex *depth)
@@ -7944,26 +8089,35 @@ static VkPipeline world_pipeline(int chars, uint32_t k, int blend,
 				    (k & 0x7fu) << 3 | (sv & 63u) << 10,
 			    (uint32_t)g_rt->vf, df };
 
-	return world_pipe(key, !scene_pipe_sync());
+	return world_pipe(key, !scene_pipe_sync(), 0);
 }
 
-static int scene_pipe_key_valid(const uint32_t key[3])
+static void scene_pipes_rewrite(void)
 {
-	VkFormat color = (VkFormat)key[1];
-	VkFormat df = (VkFormat)key[2];
-	int has_stencil = (int)((key[0] >> 2) & 1u);
+	char tmp[1100];
 
-	if (key[0] >> 16)
-		return 0;
-	if (color != VK_FORMAT_B8G8R8A8_UNORM &&
-	    color != VK_FORMAT_R16G16B16A16_SFLOAT)
-		return 0;
-	if (df != VK_FORMAT_UNDEFINED && df != VK_FORMAT_D16_UNORM &&
-	    df != g_depth_format)
-		return 0;
-	if (has_stencil && df != g_depth_format)
-		return 0;
-	return 1;
+	snprintf(tmp, sizeof(tmp), "%s.tmp", g_scene_pipe_file);
+	pthread_mutex_lock(&g_file_lock);
+	FILE *f = fopen(tmp, "wb");
+
+	if (f) {
+		int ok = 1;
+
+		for (uint32_t i = 0; i < g_world.npipe && ok; ++i) {
+			uint32_t rec[4] = { SCENE_PIPE_MAGIC,
+					    g_world.pipe[i]->key[0],
+					    g_world.pipe[i]->key[1],
+					    g_world.pipe[i]->key[2] };
+
+			if (fwrite(rec, 4, 4, f) != 4)
+				ok = 0;
+		}
+		if (fclose(f) != 0)
+			ok = 0;
+		if (!ok || rename(tmp, g_scene_pipe_file) != 0)
+			remove(tmp);
+	}
+	pthread_mutex_unlock(&g_file_lock);
 }
 
 /* At start-up: rebuild scene renderer pipelines seen in earlier sessions. */
@@ -7971,6 +8125,7 @@ static void scene_pipes_prewarm(void)
 {
 	char dir[900];
 	uint32_t rec[4], n = 0;
+	int dirty = 0;
 
 	if (scene_pipe_sync() || !cache_dir(dir, sizeof(dir)))
 		return;
@@ -7984,24 +8139,39 @@ static void scene_pipes_prewarm(void)
 		fclose(f);
 		return;
 	}
-	while (fread(rec, 4, 4, f) == 4 && rec[0] == SCENE_PIPE_MAGIC) {
+	size_t got;
+
+	while ((got = fread(rec, 1, sizeof(rec), f)) == sizeof(rec)) {
+		if (rec[0] != SCENE_PIPE_MAGIC) {
+			dirty = 1;
+			break;
+		}
 		uint32_t key[3] = { rec[1], rec[2], rec[3] };
 
-		if (!scene_pipe_key_valid(key))
+		scene_pipe_norm(key);
+		if (!scene_pipe_key_valid(key)) {
+			dirty = 1;
 			continue;
-		if (key[0] & 1u)
-			key[0] &= ~((uint32_t)(WK_PIXEL | WK_ATEST) << 3);
-		if (!(key[0] & ((uint32_t)WK_SHADOW << 3)))
-			key[0] &= ~(0x3fu << 10);
-		if (!scene_pipe_find(key)) {
-			uint32_t prev = g_world.npipe;
-
-			world_pipe(key, 0);
-			if (g_world.npipe > prev)
-				n++;
 		}
+		if (key[0] != rec[1])
+			dirty = 1;
+		if (scene_pipe_find(key)) {
+			dirty = 1;
+			continue;
+		}
+		uint32_t prev = g_world.npipe;
+
+		world_pipe(key, 0, 1);
+		if (g_world.npipe > prev)
+			n++;
 	}
+	int err = ferror(f);
+
+	if (got != 0)
+		dirty = 1;
 	fclose(f);
+	if (dirty && !err)
+		scene_pipes_rewrite();
 	if (n)
 		fprintf(stderr,
 			"[recomp] gfx: building %u scene renderer pipelines in the background\n",
@@ -9153,7 +9323,9 @@ static struct {
 	uint64_t updated; /* the frame they were last traced */
 	uint32_t phase;
 	uint32_t seed;
-	int warm; /* trace every probe before the next frame draws */
+	int warm; /* warm-up passes remaining (0 when done) */
+	uint32_t warm_k; /* next phase in the current warm-up pass */
+	int cold; /* cleared grid still in its first warm-up sweep */
 	int32_t last[3]; /* the grid's lowest cell when last traced */
 	int on; /* this batch's zone and characters take the bounce light */
 	GiU u;
@@ -11413,6 +11585,8 @@ static void gi_zone_poll(void)
 	gi_zone_built(0);
 }
 
+static void gi_warm_start(void);
+
 void gfx_gi_zone(const GfxGiZone *z)
 {
 	if (!g_dev)
@@ -11421,7 +11595,8 @@ void gfx_gi_zone(const GfxGiZone *z)
 	gi_drop();
 	g_gi.updated = 0;
 	g_gi.clear = 1; /* every probe afresh */
-	g_gi.warm = 1;
+	g_gi.cold = 1;
+	gi_warm_start();
 	if (!z || !z->nitem || !gi_init())
 		return;
 	uint64_t t0 = gfx_now_ns();
@@ -11736,7 +11911,8 @@ static int gi_probes_make(uint32_t q)
 	g_gi.updated = 0;
 	g_gi.phase = 0;
 	g_gi.clear = 1;
-	g_gi.warm = 1;
+	g_gi.cold = 1;
+	gi_warm_start();
 	fprintf(stderr,
 		"[recomp] gfx: scene bounce light: %dx%dx%d probes %.1f apart, %u rays, 1 in %u a frame, %.1f MB\n",
 		d[0], d[1], d[2], (double)sp, rays, stride,
@@ -11779,11 +11955,21 @@ static void gi_rotation(float *m)
 
 /*
  * Passes over every probe when starting over (new zone, new grid, or large
- * camera jump). Each pass adds a bounce; only the last counts as an update.
+ * camera jump). Spread across frames at GI_WARM_PER_FRAME phases per frame to
+ * avoid a single-frame GPU spike. After a full clear, shading waits until the
+ * first sweep finishes (g_gi.cold) so probes never show partial strips, and
+ * subsequent passes blend smoothly via progressive hysteresis.
  */
 #define GI_WARM 4
+#define GI_WARM_PER_FRAME 4
 /* Frames without an update after which probes are too old to blend into. */
 #define GI_GAP 30
+
+static void gi_warm_start(void)
+{
+	g_gi.warm = GI_WARM;
+	g_gi.warm_k = 0;
+}
 
 static void gi_nl_read(uint32_t slot)
 {
@@ -11814,7 +12000,7 @@ static void gi_need_warm(const int32_t *base, const int32_t d[3],
 		uint64_t da = (uint64_t)d[a];
 
 		if (s * 2 >= da)
-			g_gi.warm = 1;
+			gi_warm_start();
 		quarter |= s * 4 >= da;
 		kept *= s < da ? (uint32_t)(da - s) : 0;
 	}
@@ -11823,12 +12009,13 @@ static void gi_need_warm(const int32_t *base, const int32_t d[3],
 
 		left = left > 2 * slots ? left - 2 * slots : 0;
 		if (np - kept + left > 4 * slots)
-			g_gi.warm = 1;
+			gi_warm_start();
 	}
 	if (g_gi.updated && g_gi.updated + GI_GAP < g_serial &&
 	    !(gi_off() & GI_NO_GAP_WARM)) {
-		g_gi.warm = 1;
+		gi_warm_start();
 		g_gi.clear = 1;
+		g_gi.cold = 1;
 	}
 }
 
@@ -11970,13 +12157,13 @@ void gfx_gi_frame(const GfxGiFrame *f)
 			memcpy(u->sun2_col, f->sun2_col, 16),
 			memcpy(u->amb, f->ambient, 16);
 		gi_rotation(u->rot);
-		g_gi.phase = (g_gi.phase + 1) % stride;
 		g_gi.updated = g_serial;
 		memcpy(g_gi.last, u->base, sizeof(g_gi.last));
-		int warm = g_gi.warm;
-
-		g_gi.warm = 0;
+		int warm = g_gi.warm > 0;
 		static uint32_t told;
+
+		if (!warm)
+			g_gi.phase = (g_gi.phase + 1) % stride;
 
 		if (++told % 2000 == 1)
 			fprintf(stderr,
@@ -12071,23 +12258,35 @@ void gfx_gi_frame(const GfxGiFrame *f)
 		full_barrier(cb);
 		if (warm) {
 			uint32_t ph = u->n[2];
+			uint32_t todo = GI_WARM_PER_FRAME;
 
 			memset(g_gi.nl_host_valid, 0,
 			       sizeof(g_gi.nl_host_valid));
 			g_gi.nl_last = 0;
-			for (int p = 0; p < GI_WARM; ++p) {
-				u->org[2] = p < GI_WARM - 1 ? 1.0f : 0.0f;
-				for (uint32_t k = 0; k < stride; ++k) {
-					u->n[2] = k;
-					gi_update(cb, u, slots, 0, &pd);
+			if (g_gi.warm_k >= stride)
+				g_gi.warm_k = 0;
+			while (todo > 0 && g_gi.warm > 0) {
+				u->org[2] = 0.0f;
+				u->n[2] = g_gi.warm_k;
+				gi_update(cb, u, slots, 0, &pd);
+				if (++g_gi.warm_k >= stride) {
+					g_gi.warm_k = 0;
+					g_gi.warm--;
+					if (g_gi.warm < GI_WARM)
+						g_gi.cold = 0;
+					if (g_gi.warm > 0)
+						gi_rotation(u->rot);
 				}
-				gi_rotation(u->rot);
+				todo--;
 			}
 			u->org[2] = 0.0f;
 			u->n[2] = ph;
-			fprintf(stderr,
-				"[recomp] gfx: scene bounce light: traced every probe %d times\n",
-				GI_WARM);
+			if (!g_gi.warm) {
+				g_gi.phase = 0;
+				fprintf(stderr,
+					"[recomp] gfx: scene bounce light: traced every probe %d times\n",
+					GI_WARM);
+			}
 		} else {
 			if (g_gi.nl_host) {
 				VkBufferCopy cp = { 4,
@@ -12116,7 +12315,7 @@ void gfx_gi_frame(const GfxGiFrame *f)
 		g_gi.irr->used = g_gi.dis->used = zm->used = g_serial;
 		g_gi.irr->rec = g_gi.dis->rec = zm->rec = g_cb_index;
 	}
-	g_gi.on = 1;
+	g_gi.on = !g_gi.cold;
 }
 
 /*
