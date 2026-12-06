@@ -514,17 +514,17 @@ static const struct {
 	/* probes traced a frame: 1 in this many (0: the quality's own) */
 	{ "scene_gi_rate", offsetof(GfxFxSettings, scene_gi_rate), 0.0f },
 	/*
-	 * A test of the sun shadow's cost in the world and character shaders
-	 * (Metal): 0 the shadow, 1 the cascade picked and no fetch, 2 one
-	 * compare in it and nothing else, 3-5 the hard filter without the
-	 * characters' layers (3), the cascade band (4) or both (5).
+	 * A test of the sun shadow's cost in the world and character shaders:
+	 * 0 the shadow, 1 the cascade picked and no fetch, 2 one compare in it
+	 * and nothing else, 3-5 the hard filter without the characters' layers
+	 * (3), the cascade band (4) or both (5).
 	 */
 	{ "scene_shadow_probe", offsetof(GfxFxSettings, scene_shadow_probe),
 	  0.0f },
 	/*
-	 * Sun shadows in the world shader (Metal): the characters' layers
-	 * looked up (fixed on, FX_FIXED), and the blend into the next cascade
-	 * (Medium turns it off).
+	 * Sun shadows in the world shader: the characters' layers looked up
+	 * (fixed on, FX_FIXED), and the blend into the next cascade (Medium
+	 * turns it off).
 	 */
 	{ "scene_shadow_chars", offsetof(GfxFxSettings, scene_shadow_chars),
 	  1.0f },

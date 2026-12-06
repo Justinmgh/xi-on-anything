@@ -6347,7 +6347,7 @@ int gfx_rt_supported(void)
  */
 #define SHADOW_GLSL                                                                                                                                                      \
 	"layout(std140, set = 0, binding = 6) uniform SHB { mat4 m[4]; vec4 cas[4]; vec4 cbox[4]; vec4 dir; vec4 cam; vec4 info;\n"                                      \
-	"  mat4 cm[4]; vec4 ctx; vec4 pk; vec4 sdir; } S;\n"                                                                                                             \
+	"  mat4 cm[4]; vec4 ctx; vec4 pk; vec4 sdir; vec4 sdirc[4]; } S;\n"                                                                                              \
 	"#ifdef GFX_FS\n"                                                                                                                                                \
 	"layout(set = 0, binding = 7) uniform texture2DArray zm;\n"                                                                                                      \
 	"layout(set = 0, binding = 8) uniform texture2DArray cm;\n"                                                                                                      \
@@ -6391,39 +6391,61 @@ int gfx_rt_supported(void)
 	"  float off = 1.0 + 4.0 * sqrt(1.0 - nl * nl);\n"                                                                                                               \
 	"  float t = S.ctx.x;\n" /* the fitted layer, when there is one and the point is in it */                                                                        \
 	"  if (t > 0.0) {\n"                                                                                                                                             \
-	"    vec4 h = S.cm[0] * vec4(wp + n * (t * off) + S.sdir.xyz * t, 1.0);\n"                                                                                       \
+	"    vec4 h = S.cm[0] * vec4(wp + n * (t * off) + S.sdirc[0].xyz * t, 1.0);\n"                                                                                   \
 	"    vec2 u0 = vec2(h.x * 0.5 + 0.5, 0.5 - h.y * 0.5);\n"                                                                                                        \
-	"    if (all(lessThan(abs(h.xy), vec2(0.995))))\n"                                                                                                               \
+	"    if (all(lessThan(abs(h.xy), vec2(0.995)))) {\n"                                                                                                             \
+	"#if W_SOFT == 0\n"                                                                                                                                              \
+	"      return sh_cmp(ct, u0, 0u, h.z);\n"                                                                                                                        \
+	"#elif W_SOFT == 2\n"                                                                                                                                            \
 	"      return soft && S.pk.x > 0.0 ? sh_pcss(ct, S.cm[0], 0u, u0, h.z, S.ctx.y, S.pk.x, max(int(S.pk.y) / 2, 1), int(S.pk.z) / 2, sh_turn(wp), nl)\n"            \
 	"                                  : sh_cpcf(ct, u0, 0u, h.z, S.ctx.y * (soft ? max(S.ctx.z, 1.0) : 1.0));\n"                                                    \
+	"#else\n"                                                                                                                                                        \
+	"      return sh_cpcf(ct, u0, 0u, h.z, S.ctx.y * (soft ? max(S.ctx.z, 1.0) : 1.0));\n"                                                                           \
+	"#endif\n"                                                                                                                                                       \
+	"    }\n"                                                                                                                                                        \
 	"  }\n"                                                                                                                                                          \
 	"  if (c >= uint(S.info.y)) return 1.0;\n" /* the cascade's characters' layer, half size, only round them */                                                     \
 	"  t = 2.0 * S.cas[c].y;\n"                                                                                                                                      \
-	"  vec4 h = S.cm[1u + c] * vec4(wp + n * (t * off) + S.sdir.xyz * t, 1.0);\n"                                                                                    \
+	"  vec4 h = S.cm[1u + c] * vec4(wp + n * (t * off) + S.sdirc[c].xyz * t, 1.0);\n"                                                                                \
 	"  vec4 b = S.cbox[c];\n"                                                                                                                                        \
 	"  if (any(greaterThan(abs(h.xy), vec2(0.995))) || any(lessThan(h.xy, b.xy)) || any(greaterThan(h.xy, b.zw))) return 1.0;\n"                                     \
 	"  vec2 u1 = vec2(h.x * 0.5 + 0.5, 0.5 - h.y * 0.5);\n"                                                                                                          \
+	"#if W_SOFT == 0\n"                                                                                                                                              \
+	"  return sh_cmp(cm, u1, c, h.z);\n"                                                                                                                             \
+	"#else\n"                                                                                                                                                        \
+	"#if W_SOFT == 2\n"                                                                                                                                              \
 	"  if (soft && S.pk.x > 0.0) return sh_pcss(cm, S.cm[1u + c], c, u1, h.z, 2.0 * S.info.w, S.pk.x, max(int(S.pk.y) / 2, 1), int(S.pk.z) / 2, sh_turn(wp), nl);\n" \
+	"#endif\n"                                                                                                                                                       \
 	"  return sh_cpcf(cm, u1, c, h.z, 2.0 * S.info.w * (soft ? max(S.ctx.z, 1.0) : 1.0));\n"                                                                         \
+	"#endif\n"                                                                                                                                                       \
 	"}\n"                                                                                                                                                            \
 	"float sh_at(uint c, vec3 wp, vec3 n, bool soft) {\n"                                                                                                            \
-	"  float nl = sat(dot(n, S.sdir.xyz)), t = S.cas[c].y;\n" /* more the more the surface turns from it */                                                          \
-	"  vec4 h = S.m[c] * vec4(wp + n * (t * (1.0 + 4.0 * sqrt(1.0 - nl * nl))) + S.sdir.xyz * t, 1.0);\n"                                                            \
+	"  vec3 sd = S.sdirc[c].xyz;\n"                                                                                                                                  \
+	"  float nl = sat(dot(n, sd)), t = S.cas[c].y;\n" /* more the more the surface turns from it */                                                                  \
+	"  vec4 h = S.m[c] * vec4(wp + n * (t * (1.0 + 4.0 * sqrt(1.0 - nl * nl))) + sd * t, 1.0);\n"                                                                    \
 	"  if (abs(h.x) > 0.995 || abs(h.y) > 0.995) return -1.0;\n"                                                                                                     \
 	"  vec2 uv = vec2(h.x * 0.5 + 0.5, 0.5 - h.y * 0.5);\n"                                                                                                          \
 	"  float v;\n"                                                                                                                                                   \
+	"#if W_SOFT == 0\n"                                                                                                                                              \
+	"  v = sh_cmp(zm, uv, c, h.z);\n"                                                                                                                                \
+	"#else\n"                                                                                                                                                        \
+	"#if W_SOFT == 2\n"                                                                                                                                              \
 	"  if (soft && S.pk.x > 0.0) {\n" /* soft: all the taps in the nearest cascade, half in the next, a quarter beyond */                                            \
 	"    int k = c == 0u ? 1 : c == 1u ? 2 : 4;\n"                                                                                                                   \
 	"    v = sh_pcss(zm, S.m[c], c, uv, h.z, S.info.w, S.pk.x, max(int(S.pk.y) / k, 1), max(int(S.pk.z) / k, 4), sh_turn(wp), nl);\n"                                \
 	"  } else\n"                                                                                                                                                     \
+	"#endif\n"                                                                                                                                                       \
 	"    v = soft && S.ctx.z > 1.01 && c < 2u ? sh_cpcf(zm, uv, c, h.z, S.info.w * S.ctx.z) : sh_pcf(zm, uv, c, h.z, S.info.w);\n" /* the moon's wider */            \
+	"#endif\n"                                                                                                                                                       \
 	"  if (nl < 0.15 && abs(n.y) < 0.5) {\n" /* a wall edge-on to the light, as gfx_metal.m's */                                                                     \
 	"    vec2 e = vec2(2.0 * S.info.w, -2.0 * S.info.w);\n"                                                                                                          \
 	"    float w = 0.25 * (sh_cmp(zm, uv + e.xx, c, h.z) + sh_cmp(zm, uv + e.xy, c, h.z) +\n"                                                                        \
 	"                      sh_cmp(zm, uv + e.yx, c, h.z) + sh_cmp(zm, uv + e.yy, c, h.z));\n"                                                                        \
 	"    v = mix(v, 1.0, (1.0 - nl / 0.15) * (1.0 - abs(2.0 * w - 1.0)));\n"                                                                                         \
 	"  }\n"                                                                                                                                                          \
+	"#if W_CHARSH\n"                                                                                                                                                 \
 	"  if (v > 0.0 && S.info.y > 0.0) v = min(v, sh_char(c, wp, n, nl, soft));\n"                                                                                    \
+	"#endif\n"                                                                                                                                                       \
 	"  return v;\n"                                                                                                                                                  \
 	"}\n"                                                                                                                                                            \
 	"float shadow(vec3 wp, vec3 n, bool soft) {\n" /* soft: PCSS (the zone); a character's own the fixed filter */                                                   \
@@ -6431,14 +6453,23 @@ int gfx_rt_supported(void)
 	"  uint nc = uint(S.info.x);\n"                                                                                                                                  \
 	"  for (uint c = 0u; c < nc; ++c) {\n"                                                                                                                           \
 	"    if (S.cas[c].w == 0.0 || d > S.cas[c].x) continue;\n"                                                                                                       \
+	"#if W_PROBE == 1\n"                                                                                                                                             \
+	"    return 1.0;\n"                                                                                                                                              \
+	"#elif W_PROBE == 2\n"                                                                                                                                           \
+	"    vec4 q = S.m[c] * vec4(wp, 1.0);\n"                                                                                                                         \
+	"    return mix(1.0, sh_cmp(zm, vec2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5), c, q.z), S.info.z);\n"                                                                   \
+	"#else\n"                                                                                                                                                        \
 	"    float v = sh_at(c, wp, n, soft);\n"                                                                                                                         \
 	"    if (v < 0.0) continue;\n"                                                                                                                                   \
+	"#if W_BAND\n"                                                                                                                                                   \
 	"    float r = S.cas[c].x, f = sat((d - 0.9 * r) / (0.1 * r));\n"                                                                                                \
 	"    if (f > 0.0) {\n"                                                                                                                                           \
 	"      float w = c + 1u < nc && S.cas[c + 1u].w != 0.0 ? sh_at(c + 1u, wp, n, soft) : 1.0;\n"                                                                    \
 	"      v = mix(v, w < 0.0 ? 1.0 : w, f);\n"                                                                                                                      \
 	"    }\n"                                                                                                                                                        \
+	"#endif\n"                                                                                                                                                       \
 	"    return mix(1.0, v, S.info.z);\n"                                                                                                                            \
+	"#endif\n"                                                                                                                                                       \
 	"  }\n"                                                                                                                                                          \
 	"  return 1.0;\n"                                                                                                                                                \
 	"}\n"                                                                                                                                                            \
@@ -7158,14 +7189,18 @@ static struct {
 	VkDescriptorSetLayout dsl;
 	VkPipelineLayout layout;
 	/*
-	 * The zone's functions (keyed by W_PIXEL, W_ATEST, W_SHADOW, W_AO,
-	 * W_SPEC, W_LAMPS, W_GI) and the characters' (W_SHADOW, W_AO, W_SPEC,
-	 * W_LAMPS, W_GI), made on first use: [stage][key]
+	 * Vertex shaders keyed by chars and WK_*. Fragment shaders also carry
+	 * sh_variant() when W_SHADOW is on, so they live in a grown table.
 	 */
-	VkShaderModule mod[2][256];
+	VkShaderModule vs[256];
+	struct {
+		uint32_t key;
+		VkShaderModule m;
+	} *fmod;
+	uint32_t nfmod, capfmod;
 	VkShaderModule cast[2][2]; /* the casters': [stage][C_CHARS] */
 	struct {
-		uint32_t key[2];
+		uint32_t key[3];
 		VkPipeline p;
 	} *pipe; /* (grown: each setting's combination is another) */
 	uint32_t npipe, cappipe;
@@ -7292,31 +7327,111 @@ enum {
 };
 
 /*
- * One stage of the zone's (chars 0) or characters' (1) functions, compiled on
- * first use. k is WK_*. Characters are never per pixel or alpha tested by a
- * define.
+ * Sun shadow lookup variant baked into world and character fragment shaders:
+ * W_SOFT (0 hard, 1 fixed, 2 PCSS) in bits 0-1, W_PROBE in bits 2-3, then
+ * W_CHARSH and W_BAND. Characters always keep W_CHARSH so they shade each
+ * other.
  */
-static VkShaderModule world_module(int chars, uint32_t k, int fragment)
+enum { SV_CHARSH = 1 << 4, SV_BAND = 1 << 5 };
+
+static uint32_t sh_variant(int chars)
+{
+	uint32_t soft = g_fxs.shadow_soft_q < 0.5f   ? 0 :
+			g_fxs.shadow_softness > 0.0f ? 2 :
+						       1;
+	int probe = (int)(g_fxs.scene_shadow_probe + 0.5f);
+	uint32_t sv = g_fxs.scene_shadow_chars > 0.0f ? SV_CHARSH : 0;
+
+	if (g_fxs.scene_shadow_band > 0.0f)
+		sv |= SV_BAND;
+	if (probe == 1 || probe == 2)
+		sv |= (uint32_t)probe << 2;
+	if (probe >= 3 && probe <= 5) {
+		soft = 0;
+		if (probe != 4)
+			sv &= ~(uint32_t)SV_CHARSH;
+		if (probe != 3)
+			sv &= ~(uint32_t)SV_BAND;
+	}
+	if (chars)
+		sv |= SV_CHARSH;
+	return sv | soft;
+}
+
+/*
+ * One stage of the zone's (chars 0) or characters' (1) functions, compiled on
+ * first use. k is WK_*; sv is sh_variant() for shadowed fragment stages.
+ */
+static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
+				   int fragment)
 {
 	if (chars)
 		k &= ~(uint32_t)(WK_PIXEL | WK_ATEST);
-	VkShaderModule *m = &g_world.mod[fragment][(chars ? 128u : 0u) | k];
-	if (*m)
+	if (!fragment || !(k & WK_SHADOW))
+		sv = 0;
+	if (!fragment) {
+		VkShaderModule *m =
+			&g_world.vs[(chars ? 128u : 0u) | (k & 127u)];
+
+		if (*m)
+			return *m;
+		char d[320];
+
+		snprintf(d, sizeof(d),
+			 "#define W_PIXEL %d\n#define W_ATEST %d\n"
+			 "#define W_SHADOW %d\n#define W_AO %d\n"
+			 "#define W_SPEC %d\n#define W_LAMPS %d\n"
+			 "#define W_GI %d\n",
+			 !!(k & WK_PIXEL), !!(k & WK_ATEST), !!(k & WK_SHADOW),
+			 !!(k & WK_AO), !!(k & WK_SPEC), !!(k & WK_LAMPS),
+			 !!(k & WK_GI));
+		*m = compile_with(d, chars ? CHARS_GLSL : WORLD_GLSL, 0);
+		if (!*m)
+			fprintf(stderr,
+				"[recomp] gfx: scene renderer %s functions failed\n",
+				chars ? "characters'" : "zone's");
 		return *m;
-	char d[224];
-	snprintf(
-		d, sizeof d,
-		"#define W_PIXEL %d\n#define W_ATEST %d\n#define W_SHADOW %d\n#define W_AO %d\n#define W_SPEC %d\n#define W_LAMPS %d\n"
-		"#define W_GI %d\n",
-		!!(k & WK_PIXEL), !!(k & WK_ATEST), !!(k & WK_SHADOW),
-		!!(k & WK_AO), !!(k & WK_SPEC), !!(k & WK_LAMPS),
-		!!(k & WK_GI));
-	*m = compile_with(d, chars ? CHARS_GLSL : WORLD_GLSL, fragment);
-	if (!*m)
+	}
+	uint32_t key = (uint32_t)(chars != 0) << 13 | (sv & 63u) << 7 |
+		       (k & 127u);
+
+	for (uint32_t i = 0; i < g_world.nfmod; ++i)
+		if (g_world.fmod[i].key == key)
+			return g_world.fmod[i].m;
+	char d[320];
+
+	snprintf(d, sizeof(d),
+		 "#define W_PIXEL %d\n#define W_ATEST %d\n"
+		 "#define W_SHADOW %d\n#define W_AO %d\n"
+		 "#define W_SPEC %d\n#define W_LAMPS %d\n"
+		 "#define W_GI %d\n#define W_SOFT %u\n"
+		 "#define W_PROBE %u\n#define W_CHARSH %d\n"
+		 "#define W_BAND %d\n",
+		 !!(k & WK_PIXEL), !!(k & WK_ATEST), !!(k & WK_SHADOW),
+		 !!(k & WK_AO), !!(k & WK_SPEC), !!(k & WK_LAMPS),
+		 !!(k & WK_GI), sv & 3u, (sv >> 2) & 3u, !!(sv & SV_CHARSH),
+		 !!(sv & SV_BAND));
+	VkShaderModule m = compile_with(d, chars ? CHARS_GLSL : WORLD_GLSL, 1);
+
+	if (!m)
 		fprintf(stderr,
 			"[recomp] gfx: scene renderer %s functions failed\n",
 			chars ? "characters'" : "zone's");
-	return *m;
+	if (g_world.nfmod == g_world.capfmod) {
+		uint32_t cap = g_world.capfmod ? 2 * g_world.capfmod : 64;
+		void *p = realloc(g_world.fmod, cap * sizeof(*g_world.fmod));
+
+		if (!p) {
+			if (m)
+				vkDestroyShaderModule(g_dev, m, NULL);
+			return VK_NULL_HANDLE;
+		}
+		g_world.fmod = p;
+		g_world.capfmod = cap;
+	}
+	g_world.fmod[g_world.nfmod].key = key;
+	g_world.fmod[g_world.nfmod++].m = m;
+	return m;
 }
 
 /*
@@ -7326,22 +7441,27 @@ static VkShaderModule world_module(int chars, uint32_t k, int fragment)
 static VkPipeline world_pipeline(int chars, uint32_t k, int blend,
 				 GfxTex *depth)
 {
+	if (chars)
+		k &= ~(uint32_t)(WK_PIXEL | WK_ATEST);
+	uint32_t sv = (k & WK_SHADOW) ? sh_variant(chars) : 0;
 	uint32_t df = depth ? (uint32_t)depth->vf : 0,
 		 sf = depth && depth->has_stencil ? df : 0;
-	uint32_t key[2] = { (uint32_t)chars | (uint32_t)blend << 1 |
-				    (uint32_t)(sf != 0) << 2 | k << 3 |
-				    (uint32_t)g_rt->vf << 12,
-			    df };
+	uint32_t key[3] = { (uint32_t)(chars != 0) |
+				    (uint32_t)(blend != 0) << 1 |
+				    (uint32_t)(sf != 0) << 2 | (k & 127u) << 3 |
+				    (sv & 63u) << 10,
+			    (uint32_t)g_rt->vf, df };
 	for (uint32_t i = 0; i < g_world.npipe; ++i)
 		if (g_world.pipe[i].key[0] == key[0] &&
-		    g_world.pipe[i].key[1] == key[1])
+		    g_world.pipe[i].key[1] == key[1] &&
+		    g_world.pipe[i].key[2] == key[2])
 			return g_world.pipe[i].p;
 	if (g_world.npipe == g_world.cappipe)
 		g_world.cappipe = g_world.cappipe ? 2 * g_world.cappipe : 64,
 		g_world.pipe = realloc(g_world.pipe,
 				       g_world.cappipe * sizeof *g_world.pipe);
-	VkShaderModule vs = world_module(chars, k, 0),
-		       fs = world_module(chars, k, 1);
+	VkShaderModule vs = world_module(chars, k, sv, 0),
+		       fs = world_module(chars, k, sv, 1);
 	VkPipeline p = VK_NULL_HANDLE;
 	if (vs && fs) {
 		VkPipelineColorBlendAttachmentState bs = { 0 };
@@ -7361,7 +7481,8 @@ static VkPipeline world_pipeline(int chars, uint32_t k, int blend,
 	}
 	/* A failure is kept too, so it is not retried every draw. */
 	g_world.pipe[g_world.npipe].key[0] = key[0],
-	g_world.pipe[g_world.npipe].key[1] = key[1];
+	g_world.pipe[g_world.npipe].key[1] = key[1],
+	g_world.pipe[g_world.npipe].key[2] = key[2];
 	g_world.pipe[g_world.npipe++].p = p;
 	return p;
 }
@@ -7560,6 +7681,7 @@ typedef struct ShU {
 	float pk[4];
 	/* toward the light the maps are drawn from (dir: the light itself) */
 	float sdir[4];
+	float sdirc[GFX_SHADOW_CASCADES][4]; /* each cascade's own */
 } ShU;
 
 /*
@@ -7750,6 +7872,7 @@ static int shadow_init(uint32_t size)
 {
 	if (!world_init())
 		return 0;
+	gfx_shadow_multi = 1;
 	if (!g_shd.tried) {
 		g_shd.tried = 1;
 		g_shd.zone[0] = cast_pipeline(0, 0);
@@ -7924,35 +8047,41 @@ static void cast_char(Cast *c, const ShItem *it)
 	++c->drawn;
 }
 
-/* Redraws one cascade of the zone's layer. */
-static uint32_t shadow_zone(const GfxShadowFrame *f)
+/*
+ * Redraws cascade c of the zone's layer from items [first, first + n).
+ * next skips the barrier after another layer of the same pass group.
+ */
+static uint32_t shadow_zone(const GfxShadowFrame *f, uint32_t c, uint32_t first,
+			    uint32_t n, VkDescriptorBufferInfo wb, int next)
 {
-	int ts = shadow_pass_begin(g_shd.zmap, (uint32_t)f->redraw,
-				   GFX_PASS_SHADOW_ZONE, 0);
-	Cast c = { { { 0 } } };
-	if (f->nitem && f->nworld) {
+	int ts = shadow_pass_begin(g_shd.zmap, c, GFX_PASS_SHADOW_ZONE, next);
+	Cast ct = { { { 0 } } };
+
+	if (f->nitem && f->nworld && n && first < f->nitem) {
 		VkDescriptorBufferInfo none = { 0 };
-		cast_begin(&c, f->c[f->redraw].lmat, 0.0f,
-			   ring_put(f->world, (size_t)f->nworld * 64), none,
-			   VK_NULL_HANDLE);
-		for (uint32_t i = 0; i < f->nitem; ++i) {
+		uint32_t end = n <= f->nitem - first ? first + n : f->nitem;
+
+		cast_begin(&ct, f->c[c].lmat, 0.0f, wb, none, VK_NULL_HANDLE);
+		for (uint32_t i = first; i < end; ++i) {
 			const GfxWorldItem *it = &f->item[i];
+
 			if (!it->vb || !it->count || it->inst >= f->nworld)
 				continue;
 			int at = (it->flags & GFX_WORLD_ATEST) && it->tex &&
 				 it->tex->type == GFX_TEX_2D;
+
 			if (at)
 				it->tex->used = g_serial,
 				it->tex->rec = g_cb_index;
 			it->vb->used = g_serial;
-			cast_zone(&c, it->vb->b,
+			cast_zone(&ct, it->vb->b,
 				  at ? it->tex->view : VK_NULL_HANDLE,
 				  at ? sampler(&it->samp) : VK_NULL_HANDLE,
 				  it->inst, it->first, it->count, it->prim);
 		}
 	}
 	pass_close(ts);
-	return c.drawn;
+	return ct.drawn;
 }
 
 /*
@@ -8132,6 +8261,8 @@ void gfx_shadow_begin(const GfxShadowFrame *f)
 		u->cas[i][0] = f->c[i].radius, u->cas[i][1] = f->c[i].texel,
 		u->cas[i][2] = f->c[i].depth;
 		u->cas[i][3] = f->c[i].valid ? 1.0f : 0.0f;
+		memcpy(u->sdirc[i],
+		       f->c[i].sdir[3] > 0.0f ? f->c[i].sdir : f->sdir, 16);
 	}
 	memcpy(u->dir, f->dir, 16), memcpy(u->cam, f->cam, 16);
 	memcpy(u->sdir, f->sdir, 16);
@@ -8206,8 +8337,28 @@ void gfx_shadow_begin(const GfxShadowFrame *f)
 	} else if (f->chars && g_shd.lserial == g_serial)
 		g_shd.lc =
 			*f->chars; /* (the frame's characters so far, in arrays the host may have grown since) */
-	if (f->redraw >= 0 && f->redraw < (int32_t)nc)
-		shadow_zone(f); /* between the game's draws; resumed after */
+	uint32_t mask = f->redraw_mask & ((1u << nc) - 1);
+
+	if (!(mask & (mask - 1)))
+		mask = f->redraw >= 0 && f->redraw < (int32_t)nc ?
+			       1u << f->redraw :
+			       0;
+	if (mask) {
+		int several = (mask & (mask - 1)) != 0;
+		VkDescriptorBufferInfo wb = { 0 };
+		int next = 0;
+
+		if (f->nitem && f->nworld)
+			wb = ring_put(f->world, (size_t)f->nworld * 64);
+		for (uint32_t c = 0; c < nc; ++c) {
+			if (!(mask >> c & 1))
+				continue;
+			shadow_zone(f, c, several ? f->item_at[c] : 0,
+				    several ? f->item_n[c] : f->nitem, wb,
+				    next);
+			next = 1;
+		}
+	}
 	/* The characters' layers they read: last frame's, if it drew them */
 	if (g_shd.lag.serial && g_shd.lag.serial + 1 == g_serial) {
 		memcpy(u->cm[0], g_shd.lag.tm, 64);
@@ -8219,8 +8370,9 @@ void gfx_shadow_begin(const GfxShadowFrame *f)
 	u->ctx[1] = 1.0f / (float)g_shd.fsize,
 	u->ctx[2] = f->soft > 1.0f ? f->soft : 1.0f;
 	u->ctx[3] = fmaxf(g_fxs.shadow_fill, 0.0f);
-	int hq = g_fxs.shadow_soft_q >= 1.5f;
-	u->pk[0] = f->soft_tan, u->pk[1] = hq ? 4.0f : 2.0f,
+	int hq = g_fxs.shadow_soft_q >= 1.5f, hard = g_fxs.shadow_soft_q < 0.5f;
+
+	u->pk[0] = hard ? 0.0f : f->soft_tan, u->pk[1] = hq ? 4.0f : 2.0f,
 	u->pk[2] = hq ? 16.0f : 8.0f, u->pk[3] = 0.0f; /* gathers, compares */
 	u->info[0] = (float)nc, u->info[2] = f->strength,
 	u->info[3] = 1.0f / (float)f->size;
@@ -9973,7 +10125,7 @@ static const char GI_KERNELS_GLSL[] =
 	"layout(set = 0, binding = 6) uniform accelerationStructureEXT gas;\n"
 	/* The shadows' uniforms (SHADOW_GLSL's SH) and their zone layer */
 	"layout(std140, set = 0, binding = 7) uniform SHB { mat4 m[4]; vec4 cas[4]; vec4 cbox[4]; vec4 dir; vec4 cam; vec4 info;\n"
-	"  mat4 cm[4]; vec4 ctx; vec4 pk; vec4 sdir; } S;\n"
+	"  mat4 cm[4]; vec4 ctx; vec4 pk; vec4 sdir; vec4 sdirc[4]; } S;\n"
 	"layout(set = 0, binding = 14) uniform sampler2DArray zm;\n"
 	/*
 	 * The sun's or moon's shadow at X (normal n) from the zone's cascades,
@@ -9985,7 +10137,7 @@ static const char GI_KERNELS_GLSL[] =
 	"  for (uint c = 0u; c < uint(S.info.x); ++c) {\n"
 	"    if (S.cas[c].w == 0.0 || d > S.cas[c].x) continue;\n"
 	"    float t = S.cas[c].y;\n"
-	"    vec4 h = S.m[c] * vec4(X + n * (2.0 * t) + S.sdir.xyz * t, 1.0);\n"
+	"    vec4 h = S.m[c] * vec4(X + n * (2.0 * t) + S.sdirc[c].xyz * t, 1.0);\n"
 	"    if (abs(h.x) > 0.99 || abs(h.y) > 0.99) continue;\n"
 	"    float w = float(textureSize(zm, 0).x);\n"
 	"    ivec2 px = ivec2(clamp(vec2(h.x * 0.5 + 0.5, 0.5 - h.y * 0.5) * w, 0.0, w - 1.0));\n"
@@ -14895,6 +15047,9 @@ int gfx_init(void *window, int vsync)
 	const char *prof = getenv("FFXI_PROFILE");
 	gfx_profiling = prof && prof[0] && prof[0] != '0';
 	fx_config();
+	/* Every cascade can be drawn in one frame here, so roll 3. */
+	gfx_shadow_multi = 1;
+	gfx_fx_default("scene_shadow_roll", 3.0f);
 	const char *show = getenv("FFXI_FPS");
 	if (show && show[0] == '0')
 		g_fxs.fps = 0.0f;
