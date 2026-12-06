@@ -197,8 +197,16 @@ static Buf *buf_at(uint32_t p, uint32_t i)
 		       NULL;
 }
 
+#if !defined(__SWITCH__) && !defined(__EMSCRIPTEN__) && !defined(FFXI_UWP) && \
+	!defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
+/* Max spin before mix_lock drops gt_lock (a typical 512-frame mix). */
+#define MIX_SPIN_NS 100000ull
+#endif
+
 /*
- * Acquires g_mix without holding gt_lock across a wait on the audio thread.
+ * Acquires g_mix without holding gt_lock across a long wait on the audio
+ * thread. Spins briefly on SDL_TryLockMutex first so normal mixes avoid
+ * dropping gt_lock and paying a guest-quantum wait to get it back.
  * Callers must not access guest memory between mix_lock and mix_unlock.
  * Every reader and writer of g_bufs and g_st takes g_mix so concurrent guest
  * threads running while gt_lock is dropped cannot race on buffer state.
@@ -209,11 +217,23 @@ static int mix_lock(void)
 {
 	if (!g_mix)
 		return -1;
-#if !defined(__SWITCH__) && !defined(__EMSCRIPTEN__) && !defined(FFXI_UWP) && \
-	!defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
+#ifdef MIX_SPIN_NS
 	if (SDL_TryLockMutex(g_mix))
 		return 0;
 	if (gt_holds()) {
+		if (!gt_spin_yields()) {
+			uint64_t t0 = rt_monotonic_ns();
+			unsigned int pauses = 16;
+
+			do {
+				for (unsigned int i = 0; i < pauses; ++i)
+					plat_pause();
+				if (pauses < 256)
+					pauses *= 2;
+				if (SDL_TryLockMutex(g_mix))
+					return 0;
+			} while (rt_monotonic_ns() - t0 < MIX_SPIN_NS);
+		}
 		gt_unlock();
 		SDL_LockMutex(g_mix);
 		return 1;
