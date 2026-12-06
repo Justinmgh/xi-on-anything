@@ -297,6 +297,8 @@ static VmaAllocation g_dummy_mem;
 static GfxTex *g_dummy2d, *g_dummycube;
 static VkSampler g_lin_samp, g_near_samp,
 	g_cmp_samp; /* the fixed samplers (gfx_init) */
+/* Linear when the format supports it, else nearest (gfx_init). */
+static VkSampler g_r32_samp, g_d32_samp, g_d16_samp, g_depth_samp;
 
 static GfxTex *g_rt;
 static uint32_t g_rt_face, g_rt_level;
@@ -336,7 +338,8 @@ static VkImage *g_swap_images;
 static VkImageView *g_swap_views;
 static VkSemaphore
 	*g_swap_done; /* per image: its rendering finished, for the present */
-static int g_vsync, g_swap_stale, g_surface_lost;
+static int g_vsync, g_swap_stale, g_surface_lost, g_surface_err_logged;
+static uint64_t g_surface_retry_ns;
 static VkPipeline g_present_pipe, g_present_cas_pipe, g_overlay_pipe;
 static VkFormat g_present_pipe_format;
 
@@ -4333,7 +4336,8 @@ static struct {
 		prev_serial; /* frames the GI history and prev_view were kept */
 	VkSampler mipsamp;
 	uint32_t mip_in; /* fx_pass inputs read through mipsamp, a bit each */
-	VkImageView depth_view; /* scene depth view bound with g_near_samp */
+	VkImageView depth_view; /* current scene depth view during scene_fx */
+	VkFormat depth_fmt;
 	float focus[3]; /* the player's place in the world (gfx_set_focus) */
 	int has_focus;
 	/* What the fog and rays follow, eased from frame to frame (fx_ease) */
@@ -4777,23 +4781,27 @@ static void pass_close(int ts)
  * all). Reads in[0..n) as t0.. (up to seven), and the sun maps sh[0..2) through
  * the compare sampler. load keeps what is there.
  */
-static int fx_is_nearest(VkImageView iv, VkPipeline p)
+static VkSampler depth_sampler(VkFormat f)
 {
-	if (p && p == g_fx.zmip_pipe)
-		return 1;
+	if (f == VK_FORMAT_D16_UNORM)
+		return g_d16_samp;
+	if (f == VK_FORMAT_D32_SFLOAT)
+		return g_d32_samp;
+	return g_depth_samp;
+}
+
+static VkSampler fx_sampler(VkImageView iv, VkPipeline p, int mip)
+{
+	if ((p && p == g_fx.zmip_pipe) || (g_fx.lz && iv == g_fx.lz->view))
+		return g_r32_samp;
 	if (g_fx.depth_view && iv == g_fx.depth_view)
-		return 1;
-	if (g_fx.gimap && iv == g_fx.gimap->view)
-		return 1;
-	if (g_fx.smap && iv == g_fx.smap->view)
-		return 1;
-	if (g_fx.smapn && iv == g_fx.smapn->view)
-		return 1;
-	if (g_fx.sdummy && iv == g_fx.sdummy->view)
-		return 1;
-	if (g_fx.lz && iv == g_fx.lz->view)
-		return 1;
-	return 0;
+		return depth_sampler(g_fx.depth_fmt);
+	if ((g_fx.gimap && iv == g_fx.gimap->view) ||
+	    (g_fx.smap && iv == g_fx.smap->view) ||
+	    (g_fx.smapn && iv == g_fx.smapn->view) ||
+	    (g_fx.sdummy && iv == g_fx.sdummy->view))
+		return g_d32_samp;
+	return mip ? g_fx.mipsamp : g_lin_samp;
 }
 
 static void fx_pass(GfxTex *target, uint32_t level, int load, VkPipeline p,
@@ -4839,10 +4847,8 @@ static void fx_pass(GfxTex *target, uint32_t level, int load, VkPipeline p,
 		if (t >= 0) {
 			VkImageView iv = t < n && in[t] ? in[t] :
 							  g_dummy2d->view;
-			VkSampler smp = fx_is_nearest(iv, p) ? g_near_samp :
-					((g_fx.mip_in >> t) & 1) ?
-							       g_fx.mipsamp :
-							       g_lin_samp;
+			VkSampler smp = fx_sampler(
+				iv, p, (int)((g_fx.mip_in >> t) & 1u));
 
 			ii[i] = (VkDescriptorImageInfo){
 				smp, iv, VK_IMAGE_LAYOUT_GENERAL
@@ -11337,9 +11343,7 @@ static void rt_pass(GfxTex *target, int load, VkPipeline p, const float *vp,
 		if (t >= 0) {
 			VkImageView iv = t < n && in[t] ? in[t] :
 							  g_dummy2d->view;
-			VkSampler smp = fx_is_nearest(iv, VK_NULL_HANDLE) ?
-						g_near_samp :
-						g_lin_samp;
+			VkSampler smp = fx_sampler(iv, VK_NULL_HANDLE, 0);
 
 			ii[i] = (VkDescriptorImageInfo){
 				smp, iv, VK_IMAGE_LAYOUT_GENERAL
@@ -11493,7 +11497,8 @@ static uint32_t water_bind(VkWriteDescriptorSet *w, VkDescriptorBufferInfo *bi,
 	*bi = ring_put(&g_fx.wu, sizeof g_fx.wu);
 	ii[0] = (VkDescriptorImageInfo){ g_lin_samp, g_fx.wcol->view,
 					 VK_IMAGE_LAYOUT_GENERAL };
-	ii[1] = (VkDescriptorImageInfo){ g_near_samp, g_fx.wdep->view,
+	ii[1] = (VkDescriptorImageInfo){ depth_sampler(g_fx.wdep->vf),
+					 g_fx.wdep->view,
 					 VK_IMAGE_LAYOUT_GENERAL };
 	for (int i = 0; i < 3; ++i) {
 		w[i] = (VkWriteDescriptorSet){
@@ -13550,6 +13555,7 @@ static void scene_fx(GfxTex *color, const GfxScene *s)
 				GfxTex *scene = whole ? ct : g_fx.src;
 
 				g_fx.depth_view = depth->view;
+				g_fx.depth_fmt = depth->vf;
 				/* scene draws done before they read it */
 				g_dirty = 1;
 				if (!whole) {
@@ -13988,18 +13994,33 @@ static int recreate_surface(void)
 		g_surface = VK_NULL_HANDLE;
 	}
 	if (!SDL_Vulkan_CreateSurface(g_window, g_inst, NULL, &g_surface)) {
+		if (!g_surface_err_logged) {
+			fprintf(stderr,
+				"[recomp] gfx: surface recreate failed: %s\n",
+				SDL_GetError());
+			g_surface_err_logged = 1;
+		}
 		g_surface_lost = 1;
+		g_surface_retry_ns = gfx_now_ns() + 250000000ull;
 		return 0;
 	}
 	if (vkGetPhysicalDeviceSurfaceSupportKHR(g_phys, g_qfam, g_surface,
 						 &supported) != VK_SUCCESS ||
 	    !supported) {
+		if (!g_surface_err_logged) {
+			fprintf(stderr,
+				"[recomp] gfx: recreated surface unsupported on graphics queue\n");
+			g_surface_err_logged = 1;
+		}
 		vkDestroySurfaceKHR(g_inst, g_surface, NULL);
 		g_surface = VK_NULL_HANDLE;
 		g_surface_lost = 1;
+		g_surface_retry_ns = gfx_now_ns() + 250000000ull;
 		return 0;
 	}
 	g_surface_lost = 0;
+	g_surface_retry_ns = 0;
+	g_surface_err_logged = 0;
 	return 1;
 }
 
@@ -14007,7 +14028,11 @@ static int swap_create(void)
 {
 	if (!g_surface && !g_surface_lost)
 		return 0;
-	vkDeviceWaitIdle(g_dev);
+	if (!g_surface && g_surface_retry_ns &&
+	    gfx_now_ns() < g_surface_retry_ns)
+		return 0;
+	if (g_swap || g_surface)
+		vkDeviceWaitIdle(g_dev);
 	if (!g_surface && !recreate_surface())
 		return 0;
 	VkSurfaceCapabilitiesKHR caps;
@@ -14453,9 +14478,13 @@ void gfx_present(GfxTex *bb)
 
 		if (g_window)
 			SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
-		if (g_swap && pw > 0 && ph > 0 &&
-		    (pw != g_swap_win_w || ph != g_swap_win_h))
-			g_swap_stale = 1;
+		if (pw > 0 && ph > 0 &&
+		    (pw != g_swap_win_w || ph != g_swap_win_h)) {
+			if (g_swap)
+				g_swap_stale = 1;
+			if (g_surface_lost)
+				g_surface_retry_ns = 0;
+		}
 		cmd();
 		present_to_window(bb);
 	}
@@ -14482,6 +14511,7 @@ void gfx_resize(uint32_t w, uint32_t h)
 {
 	(void)w, (void)h;
 	g_swap_stale = 1;
+	g_surface_retry_ns = 0;
 }
 
 /* --- bring-up --- */
@@ -15046,6 +15076,31 @@ int gfx_init(void *window, int vsync)
 	VK_CHECK(vkCreateSampler(g_dev, &ps, NULL, &g_lin_samp));
 	ps.magFilter = ps.minFilter = VK_FILTER_NEAREST;
 	VK_CHECK(vkCreateSampler(g_dev, &ps, NULL, &g_near_samp));
+	VkFormatProperties fp_lin;
+
+	vkGetPhysicalDeviceFormatProperties(g_phys, VK_FORMAT_R32_SFLOAT,
+					    &fp_lin);
+	g_r32_samp = (fp_lin.optimalTilingFeatures &
+		      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ?
+			     g_lin_samp :
+			     g_near_samp;
+	vkGetPhysicalDeviceFormatProperties(g_phys, VK_FORMAT_D32_SFLOAT,
+					    &fp_lin);
+	g_d32_samp = (fp_lin.optimalTilingFeatures &
+		      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ?
+			     g_lin_samp :
+			     g_near_samp;
+	vkGetPhysicalDeviceFormatProperties(g_phys, VK_FORMAT_D16_UNORM,
+					    &fp_lin);
+	g_d16_samp = (fp_lin.optimalTilingFeatures &
+		      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ?
+			     g_lin_samp :
+			     g_near_samp;
+	vkGetPhysicalDeviceFormatProperties(g_phys, g_depth_format, &fp_lin);
+	g_depth_samp = (fp_lin.optimalTilingFeatures &
+			VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ?
+			       g_lin_samp :
+			       g_near_samp;
 	VkFilter zf = VK_FILTER_LINEAR;
 	for (int i = 0; i < 2; ++i) {
 		VkFormatProperties fp;
