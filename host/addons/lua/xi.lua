@@ -96,6 +96,22 @@ do
             end
             tried[#tried + 1] = '\n\tno file \'' .. p .. '\''
         end
+        -- An addon's library folder is often a git submodule, which GitHub's
+        -- "Download ZIP" and a plain git clone leave empty. Only the first
+        -- line of an error reaches the chat log, so say so there.
+        local top = name:match('^([^.]+)%.')
+        local dir = top and info.path .. top
+        if dir and native.fs.is_dir(dir) then
+            local empty = true
+            for _, f in ipairs(native.fs.list(dir)) do
+                if f:sub(1, 1) ~= '.' then empty = false end
+            end
+            if empty then
+                error(('module \'%s\' not found: the %s folder is empty.'
+                    .. ' Install the addon from its release download, which'
+                    .. ' includes it.'):format(name, top), 0)
+            end
+        end
         return table.concat(tried)
     end
     table.insert(searchers, 2, mapped)
