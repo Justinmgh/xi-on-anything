@@ -339,6 +339,7 @@ static VkImageView *g_swap_views;
 static VkSemaphore
 	*g_swap_done; /* per image: its rendering finished, for the present */
 static int g_vsync, g_swap_stale, g_surface_lost, g_surface_err_logged;
+static VkResult g_swap_err_logged = VK_SUCCESS;
 static uint64_t g_surface_retry_ns;
 static VkPipeline g_present_pipe, g_present_cas_pipe, g_overlay_pipe;
 static VkFormat g_present_pipe_format;
@@ -4776,11 +4777,6 @@ static void pass_close(int ts)
 	g_dirty = 1;
 }
 
-/*
- * One full-screen triangle into a level of target, within vp (x y w h; NULL:
- * all). Reads in[0..n) as t0.. (up to seven), and the sun maps sh[0..2) through
- * the compare sampler. load keeps what is there.
- */
 static VkSampler depth_sampler(VkFormat f)
 {
 	if (f == VK_FORMAT_D16_UNORM)
@@ -4804,6 +4800,11 @@ static VkSampler fx_sampler(VkImageView iv, VkPipeline p, int mip)
 	return mip ? g_fx.mipsamp : g_lin_samp;
 }
 
+/*
+ * One full-screen triangle into a level of target, within vp (x y w h; NULL:
+ * all). Reads in[0..n) as t0.. (up to seven), and the sun maps sh[0..2) through
+ * the compare sampler. load keeps what is there.
+ */
 static void fx_pass(GfxTex *target, uint32_t level, int load, VkPipeline p,
 		    const float *vp, const VkImageView *in, int n,
 		    const VkImageView *sh, const int32_t *dir)
@@ -13978,14 +13979,11 @@ static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
 	return v;
 }
 
-static int recreate_surface(void)
+static void surface_drop(void)
 {
-	VkBool32 supported = VK_FALSE;
-
-	if (!g_window)
-		return 0;
-	swap_destroy();
 	if (g_swap) {
+		vkDeviceWaitIdle(g_dev);
+		swap_destroy();
 		vkDestroySwapchainKHR(g_dev, g_swap, NULL);
 		g_swap = VK_NULL_HANDLE;
 	}
@@ -13993,29 +13991,47 @@ static int recreate_surface(void)
 		vkDestroySurfaceKHR(g_inst, g_surface, NULL);
 		g_surface = VK_NULL_HANDLE;
 	}
+}
+
+static void surface_backoff(void)
+{
+	int pw = 0, ph = 0;
+
+	surface_drop();
+	if (g_window)
+		SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+	g_swap_win_w = pw;
+	g_swap_win_h = ph;
+	g_surface_lost = 1;
+	g_surface_retry_ns = gfx_now_ns() + 250000000ull;
+}
+
+static int recreate_surface(void)
+{
+	VkBool32 supported = VK_FALSE;
+
+	if (!g_window)
+		return 0;
+	surface_drop();
 	if (!SDL_Vulkan_CreateSurface(g_window, g_inst, NULL, &g_surface)) {
-		if (!g_surface_err_logged) {
+		if (g_surface_err_logged != 1) {
 			fprintf(stderr,
 				"[recomp] gfx: surface recreate failed: %s\n",
 				SDL_GetError());
 			g_surface_err_logged = 1;
 		}
-		g_surface_lost = 1;
-		g_surface_retry_ns = gfx_now_ns() + 250000000ull;
+		surface_backoff();
 		return 0;
 	}
 	if (vkGetPhysicalDeviceSurfaceSupportKHR(g_phys, g_qfam, g_surface,
 						 &supported) != VK_SUCCESS ||
 	    !supported) {
-		if (!g_surface_err_logged) {
+		if (g_surface_err_logged != 2) {
 			fprintf(stderr,
 				"[recomp] gfx: recreated surface unsupported on graphics queue\n");
-			g_surface_err_logged = 1;
+			g_surface_err_logged = 2;
 		}
-		vkDestroySurfaceKHR(g_inst, g_surface, NULL);
-		g_surface = VK_NULL_HANDLE;
-		g_surface_lost = 1;
-		g_surface_retry_ns = gfx_now_ns() + 250000000ull;
+		surface_backoff();
 		return 0;
 	}
 	g_surface_lost = 0;
@@ -14031,22 +14047,32 @@ static int swap_create(void)
 	if (!g_surface && g_surface_retry_ns &&
 	    gfx_now_ns() < g_surface_retry_ns)
 		return 0;
-	if (g_swap || g_surface)
-		vkDeviceWaitIdle(g_dev);
-	if (!g_surface && !recreate_surface())
-		return 0;
+	int recreated = 0;
+
+	if (!g_surface) {
+		if (!recreate_surface())
+			return 0;
+		recreated = 1;
+	}
 	VkSurfaceCapabilitiesKHR caps;
 	VkResult cr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
 		g_phys, g_surface, &caps);
 
 	if (cr == VK_ERROR_SURFACE_LOST_KHR) {
-		if (!recreate_surface())
+		if (recreated || !recreate_surface()) {
+			if (recreated)
+				surface_backoff();
 			return 0;
+		}
+		recreated = 1;
 		cr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
 			g_phys, g_surface, &caps);
 	}
-	if (cr != VK_SUCCESS)
+	if (cr != VK_SUCCESS) {
+		if (cr == VK_ERROR_SURFACE_LOST_KHR || recreated)
+			surface_backoff();
 		return 0;
+	}
 	int pw = 0, ph = 0;
 
 	if (g_window)
@@ -14119,6 +14145,8 @@ static int swap_create(void)
 	ci.presentMode = mode;
 	ci.clipped = VK_TRUE;
 	ci.oldSwapchain = g_swap;
+	if (g_swap)
+		vkDeviceWaitIdle(g_dev);
 	VkSwapchainKHR sc = VK_NULL_HANDLE;
 	VkResult r = vkCreateSwapchainKHR(g_dev, &ci, NULL, &sc);
 	swap_destroy();
@@ -14126,10 +14154,22 @@ static int swap_create(void)
 		vkDestroySwapchainKHR(g_dev, g_swap, NULL);
 	g_swap = sc;
 	if (r != VK_SUCCESS) {
-		fprintf(stderr, "[recomp] gfx: swapchain failed: %d\n", (int)r);
 		g_swap = VK_NULL_HANDLE;
+		if (r == VK_ERROR_SURFACE_LOST_KHR) {
+			if (g_swap_err_logged != r) {
+				fprintf(stderr,
+					"[recomp] gfx: swapchain lost surface; retrying\n");
+				g_swap_err_logged = r;
+			}
+			surface_backoff();
+		} else if (g_swap_err_logged != r) {
+			fprintf(stderr, "[recomp] gfx: swapchain failed: %d\n",
+				(int)r);
+			g_swap_err_logged = r;
+		}
 		return 0;
 	}
+	g_swap_err_logged = VK_SUCCESS;
 	g_swap_format = sf.format;
 	g_swap_extent = ext;
 	g_swap_win_w = pw > 0 ? pw : (int)ext.width;
@@ -14482,8 +14522,11 @@ void gfx_present(GfxTex *bb)
 		    (pw != g_swap_win_w || ph != g_swap_win_h)) {
 			if (g_swap)
 				g_swap_stale = 1;
-			if (g_surface_lost)
+			if (g_surface_lost) {
+				g_swap_win_w = pw;
+				g_swap_win_h = ph;
 				g_surface_retry_ns = 0;
+			}
 		}
 		cmd();
 		present_to_window(bb);
@@ -15101,16 +15144,9 @@ int gfx_init(void *window, int vsync)
 			VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ?
 			       g_lin_samp :
 			       g_near_samp;
-	VkFilter zf = VK_FILTER_LINEAR;
-	for (int i = 0; i < 2; ++i) {
-		VkFormatProperties fp;
-		vkGetPhysicalDeviceFormatProperties(
-			g_phys, i ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT,
-			&fp);
-		if (!(fp.optimalTilingFeatures &
-		      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
-			zf = VK_FILTER_NEAREST;
-	}
+	VkFilter zf = g_d32_samp == g_lin_samp && g_d16_samp == g_lin_samp ?
+			      VK_FILTER_LINEAR :
+			      VK_FILTER_NEAREST;
 	ps.magFilter = ps.minFilter = zf;
 	ps.compareEnable = VK_TRUE;
 	ps.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
