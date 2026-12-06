@@ -15,6 +15,8 @@
   python3 tools/build_posix.py pacetest                  frame pacing
         (host/pace.c) against a made-up display, without the game
         (tests/host/pace_test.c)
+  python3 tools/build_posix.py giltest                   gil counter input
+        (host/gil_input.h), without the game (tests/host/gil_input_test.c)
   python3 tools/build_posix.py datuitest --game <folder>  the game's UI art read from its DATs (host/ui/datui.c):
         parse checks, and renders in build/datui/ (tests/host/datui_test.c)
   python3 tools/build_posix.py app --game <folder> [--server name] [--resolution WxH]
@@ -524,6 +526,14 @@ def pacetest():
     run(['build/pace_test'])
 
 
+def giltest():
+    """host/gil_input.h state machine: tests/host/gil_input_test.c."""
+    os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
+    run(CC + CFLAGS + ['-I', 'host', '-I', 'third_party/sdl3/include', '-o',
+                       'build/gil_input_test', 'tests/host/gil_input_test.c'])
+    run(['build/gil_input_test'])
+
+
 DESKTOP_ID = 'xi-on-anything'  # host64's app id on Linux (host64.c XI_APP_ID)
 DESKTOP_MARK = 'X-XI-Source-Build=true'  # an entry this wrote, not the launcher's (install.sh)
 
@@ -720,7 +730,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('target', choices=[
         'prepare', 'boot64', 'host64', 'gfxtest', 'vfstest', 'keytest',
-        'grasstest', 'pacetest', 'datuitest', 'app', 'kit', 'desktop'])
+        'grasstest', 'pacetest', 'giltest', 'datuitest', 'app', 'kit',
+        'desktop'])
     ap.add_argument('--out', default='build/kit')  # kit: where it goes
     ap.add_argument('--kit')  # host64: build from this kit
     ap.add_argument('--game', default=os.path.expanduser('~/SquareEnix/FINAL FANTASY XI'))
@@ -750,6 +761,8 @@ def main():
         return grasstest()
     if args.target == 'pacetest':
         return pacetest()
+    if args.target == 'giltest':
+        return giltest()
     if args.target == 'kit':
         return kit(args.out)
     game = os.path.abspath(args.game)

@@ -55,6 +55,9 @@
 #include "frame.h"
 #include "frametrace.h"
 #include "gfx.h"
+#if FFXI_MODERN && !defined(FFXI_WII)
+#include "gil_input.h"
+#endif
 #include "../runtime/portable/gfx/gfx_queue.h" /* -DGFX_QUEUE: the calls go through the render queue */
 #include "gthread.h"
 #include "gwin.h"
@@ -3731,6 +3734,156 @@ static int pmap_key(int scancode, int down)
 	return 0;
 }
 
+#if FFXI_MODERN && !defined(FFXI_WII)
+/*
+ * Numeric keyboard input for the game's shared gil counter ("menu    moneyctr").
+ * Offsets match CTkMenuMng, CTkMenuCtrlData, CTkMoneyCtrl and rem4line.
+ */
+enum {
+	GIL_MGR_ACTIVE = 0x54, /* CTkMenuCtrlData* of the focused menu */
+	GIL_MGR_BLOCKED = 0xb4, /* 1 while menu input is blocked */
+	GIL_LOG_REM4 = 0x20, /* rem4line* inside the chat log handler */
+	GIL_REM4_EXPANDED = 0x48, /* non-zero when expanded chat log is up */
+	GIL_WIN_LAYOUT = 0x04, /* layout header (+0x46: 16-byte menu name) */
+	GIL_WIN_HANDLER = 0x0c, /* menu handler object (CTkMoneyCtrl*) */
+	GIL_WIN_STATE = 0x10, /* 0x0e while closing */
+	GIL_WIN_LOCKOUT = 0x56, /* frames remaining before menu accepts input */
+	GIL_WIN_CANCEL_ONLY = 0x5d, /* non-zero: only Cancel is accepted */
+	GIL_WIN_HIDDEN = 0x70, /* non-zero: window hidden/suspended */
+	GIL_LAYOUT_NAME = 0x46,
+	GIL_MONEY_WIN = 0x08, /* back-pointer to CTkMenuCtrlData* */
+	GIL_MONEY_STEP = 0x20, /* int32_t power of 10 (1..100000000) */
+	GIL_MONEY_MAX = 0x24, /* int32_t upper limit */
+	GIL_MONEY_VAL = 0x28, /* int32_t current gil value */
+};
+
+static struct gil_input g_gil;
+
+static int gil_mapped(uint32_t addr, uint32_t len)
+{
+	if (addr < 0x10000u || !len || (uint64_t)addr + len > 0xFFF00000ull)
+		return 0;
+	for (uint32_t p = addr & ~0xFFFu;; p += 0x1000u) {
+		if (!gwin_is_committed(p))
+			return 0;
+		if (p >= ((addr + len - 1u) & ~0xFFFu))
+			return 1;
+	}
+}
+
+static int gil_rem4_expanded(void)
+{
+	if (!gil_mapped(LOG_INST, 4u))
+		return 0;
+	uint32_t log = rd32(LOG_INST);
+
+	if (!gil_mapped(log, GIL_LOG_REM4 + 4u))
+		return 0;
+	uint32_t rem4 = rd32(log + GIL_LOG_REM4);
+
+	if (!gil_mapped(rem4, GIL_REM4_EXPANDED + 1u))
+		return 0;
+	return rd8(rem4 + GIL_REM4_EXPANDED) != 0;
+}
+
+static uint32_t gil_active(uint32_t *handler_out, int *blocked_out)
+{
+	if (blocked_out)
+		*blocked_out = 0;
+	if (!gil_mapped(MGR, GIL_MGR_BLOCKED + 1u))
+		return 0;
+	uint32_t win = rd32(MGR + GIL_MGR_ACTIVE);
+
+	if (!gil_mapped(win, GIL_WIN_HIDDEN + 1u))
+		return 0;
+	if (rd32(win + GIL_WIN_STATE) == 0xeu)
+		return 0;
+	uint32_t layout = rd32(win + GIL_WIN_LAYOUT);
+
+	if (!gil_mapped(layout, GIL_LAYOUT_NAME + 16u))
+		return 0;
+	if (memcmp(GUEST_PTR(layout + GIL_LAYOUT_NAME), "menu    moneyctr", 16))
+		return 0;
+	uint32_t handler = rd32(win + GIL_WIN_HANDLER);
+
+	if (!gil_mapped(handler, GIL_MONEY_VAL + 4u) ||
+	    rd32(handler + GIL_MONEY_WIN) != win)
+		return 0;
+	if (blocked_out)
+		*blocked_out = rd8(MGR + GIL_MGR_BLOCKED) == 1 ||
+			       rd8(win + GIL_WIN_HIDDEN) != 0 ||
+			       rd8(win + GIL_WIN_CANCEL_ONLY) != 0 ||
+			       (int16_t)rd16(win + GIL_WIN_LOCKOUT) > 0 ||
+			       gil_rem4_expanded();
+	if (handler_out)
+		*handler_out = handler;
+	return win;
+}
+
+static SDL_Keycode gil_resolved_key(SDL_Scancode sc, SDL_Keymod mod)
+{
+#if !defined(__SWITCH__) && !defined(__EMSCRIPTEN__) && !defined(FFXI_UWP)
+	return SDL_GetKeyFromScancode(sc, mod, false);
+#else
+	(void)sc;
+	(void)mod;
+	return SDLK_UNKNOWN;
+#endif
+}
+
+static void gil_sync(void)
+{
+	uint32_t handler = 0;
+	uint32_t win = gil_active(&handler, NULL);
+	int32_t val = win ? (int32_t)rd32(handler + GIL_MONEY_VAL) : 0;
+
+	gil_input_sync(&g_gil, win, val);
+}
+
+static int gil_event(const void *sdl_event)
+{
+	const SDL_Event *e = (const SDL_Event *)sdl_event;
+
+	switch (e->type) {
+	case SDL_EVENT_WINDOW_FOCUS_LOST:
+	case SDL_EVENT_KEY_UP:
+		return gil_input_event(&g_gil, e, 0, 0, 0, NULL, NULL, 0,
+				       SDLK_UNKNOWN, 0);
+	case SDL_EVENT_TEXT_INPUT:
+		if (!g_gil.eat_text)
+			return 0;
+		return gil_input_event(&g_gil, e, 0, 0, xi_chat_typing(), NULL,
+				       NULL, 0, SDLK_UNKNOWN, 0);
+	case SDL_EVENT_KEY_DOWN: {
+		uint32_t handler = 0;
+		int blocked = 0;
+		uint32_t win = gil_active(&handler, &blocked);
+
+		if (!win)
+			return gil_input_event(&g_gil, e, 0, 0,
+					       xi_chat_typing(), NULL, NULL, 0,
+					       SDLK_UNKNOWN, 0);
+		int32_t val = (int32_t)rd32(handler + GIL_MONEY_VAL);
+		int32_t step = (int32_t)rd32(handler + GIL_MONEY_STEP);
+		int32_t max = (int32_t)rd32(handler + GIL_MONEY_MAX);
+		int32_t old_val = val, old_step = step;
+		SDL_Keycode key = gil_resolved_key(e->key.scancode, e->key.mod);
+		int taken = gil_input_event(&g_gil, e, win, blocked,
+					    xi_chat_typing(), &val, &step, max,
+					    key, gil_input_numpad_always());
+
+		if (taken && (val != old_val || step != old_step)) {
+			wr32(handler + GIL_MONEY_VAL, (uint32_t)val);
+			wr32(handler + GIL_MONEY_STEP, (uint32_t)step);
+		}
+		return taken;
+	}
+	default:
+		return 0;
+	}
+}
+#endif
+
 /*
  * The Gamepad window (F12), for builds without Config > Advanced: Config >
  * Gamepad's rows, drawn by the overlay (host/addons/gui.cpp xi_gui_gamepad).
@@ -5657,6 +5810,9 @@ void modern_frame(void)
 {
 	static int state; /* 0 waiting for the menus, 1 in, -1 not this build */
 	static unsigned frames;
+#if FFXI_MODERN && !defined(FFXI_WII)
+	gil_sync();
+#endif
 	if (state == 2 &&
 	    SDL_GetAtomicInt(&g_gp_want)) /* the touch controls' Pad */
 	{
@@ -5755,6 +5911,9 @@ void modern_init(const ModernSetup *setup)
 	padmap_init(
 		g_data_dir); /* the controllers' own mappings (Config > Gamepad's Sticks) */
 	user32_key_filter = pmap_key;
+#if FFXI_MODERN && !defined(FFXI_WII)
+	user32_game_event_hook = gil_event;
+#endif
 	if (!setup->fps_given && setup->fps_divisor &&
 	    cfg_value(path, "fps_divisor", buf, sizeof buf)) {
 		long d = strtol(buf, NULL, 10);
