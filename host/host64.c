@@ -136,7 +136,7 @@
 #include "addons/addons.h"
 #include "addons/game.h"
 #include "addons/host.h"
-#if defined(_WIN32) || defined(__SWITCH__)
+#if defined(_WIN32) || defined(__SWITCH__) || defined(XI_SAMPLER_POSIX)
 #include "sampler.h"
 #endif
 #include "../runtime/portable/winapi/thunk.h"
@@ -3190,14 +3190,13 @@ int main(int argc, char **argv)
 	frametrace_setup(data_dir);
 	/* IFFXiEntry::GameStart(pCore, &pFFXiMessage): the game runs inside this call */
 	rt_log("[recomp] GameStart\n");
-#if defined(_WIN32) || defined(__SWITCH__)
+#if defined(_WIN32) || defined(__SWITCH__) || defined(XI_SAMPLER_POSIX)
 	/* FFXI_SAMPLE: sample this thread (tools/debug/sample_report.py) */
-	if (getenv("FFXI_SAMPLE") && getenv("FFXI_SAMPLE")[0])
-		rt_log("[recomp] sampling the game thread to %s: %s\n",
-		       getenv("FFXI_SAMPLE"),
-		       sampler_start(getenv("FFXI_SAMPLE")) ?
-			       "on" :
-			       "cannot write it");
+	const char *sample = getenv("FFXI_SAMPLE");
+
+	if (sample && sample[0])
+		rt_log("[recomp] sampling the game thread to %s: %s\n", sample,
+		       sampler_start(sample) ? "on" : "cannot write it");
 #endif
 	uint32_t start[2] = { gamecore_object(), out };
 	xi_host_game_started = 1;
