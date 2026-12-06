@@ -163,6 +163,7 @@ when its texture is mostly green. `FFXI_GRASS_LOG=1` logs each ground texture an
 | How far it grows, in yalms | Nature › [Grass] Distance | `grass_radius` | 40 (10–100 menu) |
 | Tuft height, in yalms | Nature › [Grass] Height | `grass_height` | 0.5 (0.2–1.5 menu) |
 | Wind sway, as a share of the height | Nature › [Grass] Wind | `grass_wind` | 0.15 (0–0.5) |
+| Grass in the Mog Garden | Nature › [Grass] Mog Garden | `grass_mog_garden` | 1 |
 | Tuft width / steepest ground in degrees | | `grass_width`, `grass_slope` | 0.6 / 35 |
 
 ## 7. World detail and distance

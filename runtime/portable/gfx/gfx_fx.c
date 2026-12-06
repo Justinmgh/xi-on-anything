@@ -619,7 +619,7 @@ static const struct {
 	 * every back end but the Wii's. On or off; how far from the player it
 	 * grows; tufts per square unit near the player; a tuft's height and
 	 * width; the steepest ground in degrees; how far tips sway as a share
-	 * of the height.
+	 * of the height; whether it grows in the Mog Garden.
 	 */
 	{ "grass", offsetof(GfxFxSettings, grass), 0.0f },
 	{ "grass_radius", offsetof(GfxFxSettings, grass_radius), 40.0f },
@@ -628,6 +628,7 @@ static const struct {
 	{ "grass_width", offsetof(GfxFxSettings, grass_width), 0.6f },
 	{ "grass_slope", offsetof(GfxFxSettings, grass_slope), 35.0f },
 	{ "grass_wind", offsetof(GfxFxSettings, grass_wind), 0.15f },
+	{ "grass_mog_garden", offsetof(GfxFxSettings, grass_mog_garden), 1.0f },
 };
 
 /*

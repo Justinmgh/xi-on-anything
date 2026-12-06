@@ -48,9 +48,10 @@ int d3d8_get_transform(uint32_t ts, float m[16]);
 int d3d8_get_render_state(uint32_t rs, uint32_t *v);
 /*
  * The player's place in the world for the grass (d3d8_grass.inc), or NULL for
- * none. Called in order with the draws (d3d8_host_call). Not on the Wii.
+ * none, and the zone's id (0 when not known). Called in order with the draws
+ * (d3d8_host_call). Not on the Wii.
  */
-void d3d8_grass_focus(const float *pos);
+void d3d8_grass_focus(const float *pos, uint32_t zone);
 /* Draws whose state is logged next (counted down; only the draws on the game's thread: FFXI_D3D_WORKER=0). */
 extern int d3d8_probe_draws;
 /* Called at every Present after the present hook, with the back buffer the frame is in: where the

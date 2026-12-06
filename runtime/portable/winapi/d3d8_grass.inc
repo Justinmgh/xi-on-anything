@@ -28,15 +28,18 @@ static struct {
 	GfxTex *blade;
 	float focus[3];
 	int has_focus;
+	uint32_t zone;
 	int fresh; /* reset for this zone change already */
+	int place_focus; /* has_focus at the last reset */
 	struct grass_vtx *sway;
 	uint32_t sway_cap;
 	uint64_t t0;
 } g_grass;
 
 /* d3d8.h: from the render queue, in order with the draws */
-void d3d8_grass_focus(const float *pos)
+void d3d8_grass_focus(const float *pos, uint32_t zone)
 {
+	g_grass.zone = zone;
 	g_grass.has_focus = pos != NULL;
 	if (pos)
 		memcpy(g_grass.focus, pos, sizeof(g_grass.focus));
@@ -52,10 +55,14 @@ static void grass_drop(struct grass_cell *c, void *ctx)
 	c->gpu[0] = c->gpu[1] = NULL;
 }
 
-/* A zone change: nothing kept from the zone before. */
+/*
+ * A zone change: nothing kept from the zone before. The player coming or
+ * going is one too. The lobby draws a zone with no player, and signing in
+ * goes from it straight to the player's zone.
+ */
 static void grass_new_place(void)
 {
-	if (g_sunv.idle < 30 && g_grass.has_focus) {
+	if (g_sunv.idle < 30 && g_grass.has_focus == g_grass.place_focus) {
 		g_grass.fresh = 0;
 		return;
 	}
@@ -63,6 +70,10 @@ static void grass_new_place(void)
 		return;
 	grass_reset(&g_grass.g, grass_drop, NULL);
 	g_grass.fresh = 1;
+	g_grass.place_focus = g_grass.has_focus;
+	if (getenv("FFXI_GRASS_LOG"))
+		rt_log("[recomp] grass: new place (%s)\n",
+		       g_grass.has_focus ? "player" : "no player");
 }
 
 /*
@@ -231,7 +242,10 @@ static int grass_visible(const float *vp, const float *lo, const float *hi)
 /* The world's scene is done: grow and draw the grass into it. */
 static void grass_flush(void)
 {
-	int on = gfx_fx_get("grass") != 0.0f;
+	enum { MOG_GARDEN = 280 };
+	int on = gfx_fx_get("grass") != 0.0f &&
+		 (g_grass.zone != MOG_GARDEN ||
+		  gfx_fx_get("grass_mog_garden") != 0.0f);
 
 	if (on != g_grass.on) {
 		if (!on)
