@@ -265,18 +265,30 @@ static int g_frame_open;
 static VkCommandBuffer g_cb; /* the frame's commands being recorded */
 /*
  * GPU time per pass (gfx_pass_timing). Each timed pass writes a timestamp
- * before and after into the frame's query pool. The frame gets two more: the
- * start of its first command buffer and the end of the present. They are read
- * when the slot comes round again, FRAMES - 1 frames late.
+ * before and after into the frame's query pool, plus up to TS_CB_MAX command
+ * buffer start/end pairs at TS_CB_BASE. Read when the slot comes round again,
+ * FRAMES frames late.
  */
-enum { TS_MAX = 128, TS_FRAME = 2 * TS_MAX, TS_QUERIES = TS_FRAME + 2 };
+enum {
+	TS_MAX = 512,
+	TS_CB_MAX = 8,
+	TS_CB_BASE = 2 * TS_MAX,
+	TS_QUERIES = TS_CB_BASE + 2 * TS_CB_MAX,
+};
 static VkQueryPool g_ts_pool[FRAMES];
 static uint8_t
 	g_ts_pass[FRAMES]
 		 [TS_MAX]; /* each frame's timed passes' GFX_PASS_* in order */
+static uint8_t g_ts_casc[FRAMES][TS_MAX]; /* shadow zone cascade, 0xff none */
 static uint32_t g_ts_n[FRAMES]; /* how many */
-/* 0 untimed, 1 reset and start written, 2 end too */
+static uint32_t g_ts_dropped[FRAMES]; /* timed passes past TS_MAX */
+/* 0 untimed, 1 query pool reset for this frame */
 static uint8_t g_ts_state[FRAMES];
+static uint8_t g_ts_ncb[FRAMES]; /* command buffers timed in this slot */
+static uint8_t g_ts_cb_open[FRAMES]; /* open CB has a start timestamp */
+static uint8_t g_ts_traced[FRAMES]; /* frame trace active in this slot */
+static uint8_t g_ts_passes_on[FRAMES]; /* pass timing active in this slot */
+static uint64_t g_scene_done_serial; /* gfx_scene_done ran in this frame + 1 */
 static uint64_t
 	g_ts_mask; /* the queue's valid timestamp bits; 0: no timestamps */
 static double g_ts_period; /* ns a tick */
@@ -653,64 +665,200 @@ static uint64_t completed(void)
 	return g_completed;
 }
 
-/* Adds a finished slot's timestamps to the profile's sums. */
+/*
+ * Modular tick delta z - a under g_ts_mask. Returns 0 when z is behind a
+ * (signed half-range check so 32-bit and 36-bit counters wrap cleanly).
+ */
+static uint64_t ts_diff(uint64_t a, uint64_t z)
+{
+	uint64_t d = (z - a) & g_ts_mask;
+	uint64_t hi = (g_ts_mask >> 1) + 1;
+
+	return d < hi ? d : 0;
+}
+
+/* Adds a finished slot's timestamps to the profile and frame trace. */
 static void ts_read(uint32_t slot)
 {
-	uint32_t n = g_ts_n[slot];
-	int state = g_ts_state[slot];
-	g_ts_n[slot] = 0, g_ts_state[slot] = 0;
+	uint32_t n = g_ts_n[slot], dropped = g_ts_dropped[slot];
+	uint32_t ncb = g_ts_ncb[slot];
+	uint32_t serial = (uint32_t)g_frames[slot].serial;
+	int state = g_ts_state[slot], traced = g_ts_traced[slot];
+	int passes_on = g_ts_passes_on[slot];
+
+	g_ts_n[slot] = 0;
+	g_ts_dropped[slot] = 0;
+	g_ts_ncb[slot] = 0;
+	g_ts_cb_open[slot] = 0;
+	g_ts_state[slot] = 0;
+	g_ts_traced[slot] = 0;
+	g_ts_passes_on[slot] = 0;
 	if (!state)
 		return;
-	uint64_t t[TS_QUERIES];
+	uint64_t pass_ns[GFX_TRACE_PASSES] = { 0 };
+	uint64_t sh_ns[GFX_SHADOW_CASCADES] = { 0 };
+	uint64_t sum_pass_ns = 0, busy_ns = 0, span_ns = 0, overlap_ns = 0;
+	static uint64_t t[2 * TS_MAX];
+
 	if (n &&
 	    vkGetQueryPoolResults(g_dev, g_ts_pool[slot], 0, 2 * n,
 				  2 * n * sizeof(uint64_t), t, sizeof(uint64_t),
 				  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
 		/* as gfx_metal.m: from its start or last pass's end */
 		uint64_t last = 0;
+		int has_last = 0;
+
 		for (uint32_t i = 0; i < n; ++i) {
 			uint64_t a = t[2 * i] & g_ts_mask,
 				 z = t[2 * i + 1] & g_ts_mask;
-			if (a < last)
+
+			if (has_last && ts_diff(a, last))
 				a = last;
-			if (z > a)
-				gfx_pass_add(g_ts_pass[slot][i],
-					     (uint64_t)((double)(z - a) *
-							g_ts_period));
-			if (z > last)
+			uint64_t d = ts_diff(a, z);
+
+			if (d) {
+				uint64_t ns =
+					(uint64_t)((double)d * g_ts_period);
+				uint8_t p = g_ts_pass[slot][i];
+				uint8_t c = g_ts_casc[slot][i];
+
+				if (passes_on)
+					gfx_pass_add(p, ns);
+				if (p < GFX_TRACE_PASSES)
+					pass_ns[p] += ns;
+				if (p == GFX_PASS_SHADOW_ZONE &&
+				    c < GFX_SHADOW_CASCADES)
+					sh_ns[c] += ns;
+				sum_pass_ns += ns;
+			}
+			if (!has_last || ts_diff(last, z)) {
 				last = z;
+				has_last = 1;
+			}
 		}
 	}
-	if (state == 2 &&
-	    vkGetQueryPoolResults(g_dev, g_ts_pool[slot], TS_FRAME, 2,
-				  2 * sizeof(uint64_t), t, sizeof(uint64_t),
-				  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-		uint64_t a = t[0] & g_ts_mask, z = t[1] & g_ts_mask;
-		if (z > a)
-			gfx_pass_gpu((uint64_t)((double)(z - a) * g_ts_period));
+	if (ncb && vkGetQueryPoolResults(
+			   g_dev, g_ts_pool[slot], TS_CB_BASE, 2 * ncb,
+			   2 * ncb * sizeof(uint64_t), t, sizeof(uint64_t),
+			   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+		uint64_t first_a = 0, last_z = 0;
+		int has_cb = 0;
+
+		for (uint32_t i = 0; i < ncb; ++i) {
+			uint64_t a = t[2 * i] & g_ts_mask,
+				 z = t[2 * i + 1] & g_ts_mask;
+			uint64_t full = ts_diff(a, z);
+
+			if (!full)
+				continue;
+			if (!has_cb) {
+				first_a = a;
+				last_z = z;
+				has_cb = 1;
+				busy_ns +=
+					(uint64_t)((double)full * g_ts_period);
+				continue;
+			}
+			uint64_t ov = ts_diff(a, last_z);
+
+			if (ov) {
+				if (ov > full)
+					ov = full;
+				overlap_ns +=
+					(uint64_t)((double)ov * g_ts_period);
+				a = last_z;
+			}
+			uint64_t d = ts_diff(a, z);
+
+			if (d)
+				busy_ns += (uint64_t)((double)d * g_ts_period);
+			if (ts_diff(last_z, z))
+				last_z = z;
+		}
+		if (has_cb) {
+			uint64_t sd = ts_diff(first_a, last_z);
+
+			span_ns = sd ? (uint64_t)((double)sd * g_ts_period) :
+				       busy_ns;
+			if (span_ns < busy_ns)
+				span_ns = busy_ns;
+		}
+		if (passes_on && busy_ns)
+			gfx_pass_gpu(busy_ns);
 	}
-	gfx_pass_frame();
+	if (passes_on)
+		gfx_pass_frame();
+	if (traced && serial) {
+		struct gfx_trace_gpu *g =
+			&gfx_trace.gpu[serial % GFX_TRACE_GPU];
+		uint64_t busy = busy_ns ? busy_ns : sum_pass_ns;
+		uint64_t span = span_ns ? span_ns : busy;
+
+		GFX_SHOWN_SET(&g->seq, 0);
+		g->untagged = 0;
+		g->dropped = dropped;
+		g->busy_ns = busy;
+		g->overlap_ns = overlap_ns;
+		g->span_ns = span;
+		g->own_ns = 0;
+		g->gap_ns = passes_on && busy > sum_pass_ns ?
+				    busy - sum_pass_ns :
+				    0;
+		g->luma = NAN;
+		memcpy(g->pass_ns, pass_ns, sizeof(g->pass_ns));
+		memcpy(g->sh_ns, sh_ns, sizeof(g->sh_ns));
+		GFX_SHOWN_SET(&g->seq, serial + 1);
+	}
 }
 
 /*
- * Starts the frame's first command buffer: resets its pool (outside a pass) and
- * writes the frame's start.
+ * Resets the frame's timestamp pool on its first command buffer whenever pass
+ * timing or frame tracing is active.
  */
 static void ts_frame_start(VkCommandBuffer cb)
 {
-	if (g_ts_state[g_frame] || !gfx_pass_timing_on())
+	int passes_on = gfx_pass_timing_on();
+
+	if (g_ts_state[g_frame] || (!passes_on && !gfx_tracing))
 		return;
 	if (!g_ts_mask) {
 		static int said;
-		if (!said++)
+
+		if (passes_on && !said++)
 			fprintf(stderr,
 				"[recomp] gfx: no GPU timestamps on this queue: no time per pass in the profile\n");
 		return;
 	}
 	vkCmdResetQueryPool(cb, g_ts_pool[g_frame], 0, TS_QUERIES);
-	vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-			    g_ts_pool[g_frame], TS_FRAME);
 	g_ts_state[g_frame] = 1;
+	g_ts_n[g_frame] = 0;
+	g_ts_dropped[g_frame] = 0;
+	g_ts_ncb[g_frame] = 0;
+	g_ts_cb_open[g_frame] = 0;
+	g_ts_traced[g_frame] = gfx_tracing != 0;
+	g_ts_passes_on[g_frame] = passes_on != 0;
+}
+
+static void ts_cb_start(VkCommandBuffer cb)
+{
+	if (g_ts_state[g_frame] != 1 || g_ts_cb_open[g_frame] ||
+	    g_ts_ncb[g_frame] >= TS_CB_MAX)
+		return;
+	vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			    g_ts_pool[g_frame],
+			    TS_CB_BASE + 2 * (uint32_t)g_ts_ncb[g_frame]);
+	g_ts_cb_open[g_frame] = 1;
+}
+
+static void ts_cb_end(VkCommandBuffer cb)
+{
+	if (!g_ts_cb_open[g_frame])
+		return;
+	vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+			    g_ts_pool[g_frame],
+			    TS_CB_BASE + 2 * (uint32_t)g_ts_ncb[g_frame] + 1);
+	g_ts_ncb[g_frame]++;
+	g_ts_cb_open[g_frame] = 0;
 }
 
 /*
@@ -721,11 +869,16 @@ static int ts_begin(VkCommandBuffer cb, int pass)
 {
 	uint32_t i = g_ts_n[g_frame];
 
-	if (pass < 0 || g_ts_state[g_frame] != 1 || i >= TS_MAX)
+	if (pass < 0 || g_ts_state[g_frame] != 1 || !g_ts_passes_on[g_frame])
 		return -1;
+	if (i >= TS_MAX) {
+		g_ts_dropped[g_frame]++;
+		return -1;
+	}
 	vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 			    g_ts_pool[g_frame], 2 * i);
 	g_ts_pass[g_frame][i] = (uint8_t)pass;
+	g_ts_casc[g_frame][i] = 0xff;
 	g_ts_n[g_frame] = i + 1;
 	return (int)i;
 }
@@ -848,6 +1001,7 @@ static void gt_collect(void)
 }
 
 static void gi_nl_read(uint32_t slot);
+static void gi_trace_read(uint32_t slot);
 
 static void frame_begin(void)
 {
@@ -855,13 +1009,17 @@ static void frame_begin(void)
 		return;
 	Frame *f = &g_frames[g_frame];
 	uint64_t t0 = gfx_profiling || gfx_tracing ? gfx_now_ns() : 0;
+
+	gfx_cpu_enter(GFX_CPU_GPU_WAIT);
 	wait_value(f->value);
-	if (gfx_profiling)
+	gfx_cpu_leave(GFX_CPU_GPU_WAIT);
+	if (gfx_profiling && t0)
 		g_prof.sem_ns += gfx_now_ns() - t0;
-	if (gfx_tracing)
+	if (gfx_tracing && t0)
 		gfx_trace.gpu_wait_ns += gfx_now_ns() - t0;
 	ts_read(g_frame);
 	gi_nl_read(g_frame);
+	gi_trace_read(g_frame);
 	if (g_gt_on > 0)
 		gt_collect();
 	completed();
@@ -924,6 +1082,7 @@ static VkCommandBuffer cmd(void)
 		g_dirty = 1; /* earlier submissions may still be writing */
 		g_bound = VK_NULL_HANDLE, g_dyn.valid = 0;
 		ts_frame_start(g_cb);
+		ts_cb_start(g_cb);
 		if (g_gt_on > 0 && !g_gt[g_frame].n)
 			gt_mark(GT_FRAME);
 	}
@@ -1017,6 +1176,7 @@ static void *ring(size_t n, size_t align, VkBuffer *buf, VkDeviceSize *off)
 		if (at + n <= c->size) {
 			c->used = at + (uint32_t)n;
 			g_prof.bytes += n;
+			gfx_trace.up_bytes += n;
 			*buf = c->buf;
 			*off = at;
 			g_ring_base = c->p, g_ring_size = c->size;
@@ -1093,12 +1253,17 @@ static void submit_ex(int wait, VkSemaphore wait_sem, VkSemaphore signal_sem)
 		cbs[n++] = g_upcb;
 	}
 	if (g_cb) {
+		ts_cb_end(g_cb);
 		VK_CHECK(vkEndCommandBuffer(g_cb));
 		cbs[n++] = g_cb;
 	}
 	if (!n && !wait_sem && !signal_sem) {
-		if (wait)
+		if (wait && g_submits) {
+			gfx_trace.syncs++;
+			gfx_cpu_enter(GFX_CPU_SYNC);
 			wait_value(g_submits);
+			gfx_cpu_leave(GFX_CPU_SYNC);
+		}
 		return;
 	}
 	uint64_t value = ++g_submits;
@@ -1124,11 +1289,16 @@ static void submit_ex(int wait, VkSemaphore wait_sem, VkSemaphore signal_sem)
 	si.pWaitSemaphores = &wait_sem;
 	si.pWaitDstStageMask = &stage;
 	VK_CHECK(vkQueueSubmit(g_queue, 1, &si, VK_NULL_HANDLE));
+	gfx_trace.cmdbufs += n;
 	g_frames[g_frame].value = value;
 	g_cb = g_upcb = VK_NULL_HANDLE;
 	g_cb_index++;
-	if (wait)
+	if (wait) {
+		gfx_trace.syncs++;
+		gfx_cpu_enter(GFX_CPU_SYNC);
 		wait_value(value);
+		gfx_cpu_leave(GFX_CPU_SYNC);
+	}
 }
 
 static void submit(int wait)
@@ -1687,6 +1857,7 @@ void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 	c.imageExtent = (VkExtent3D){ w, h, 1 };
 	vkCmdCopyBufferToImage(transfer_cb(t), buf, t->img,
 			       VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+	gfx_trace.blits++;
 	t->used = g_serial;
 }
 
@@ -1758,6 +1929,7 @@ static void queue_readback(GfxTex *t, uint32_t face, uint32_t level, uint32_t w,
 	c.imageExtent = (VkExtent3D){ w, h, 1 };
 	vkCmdCopyImageToBuffer(g_cb, t->img, VK_IMAGE_LAYOUT_GENERAL, buf, 1,
 			       &c);
+	gfx_trace.blits++;
 	/* The host reads it after the submission's wait. */
 	VkMemoryBarrier m = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 	m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1872,6 +2044,7 @@ void gfx_copy(GfxTex *src, uint32_t sface, uint32_t slevel, uint32_t sx,
 	c.extent = (VkExtent3D){ w, h, 1 };
 	vkCmdCopyImage(g_cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img,
 		       VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+	gfx_trace.blits++;
 	g_dirty = 1;
 	src->used = dst->used = g_serial;
 	src->rec = dst->rec = g_cb_index;
@@ -1925,6 +2098,15 @@ static GfxTex *depth_attachment(void)
 	return g_scratch_depth;
 }
 
+/* A frame trace's tag for one of the game's own passes. */
+static int game_pass(void)
+{
+	if (g_scene_done_serial == g_serial + 1)
+		return GFX_PASS_GAME_UI;
+	return g_rt->w >= 512 && g_rt->h >= 512 ? GFX_PASS_GAME_WORLD :
+						  GFX_PASS_GAME_OTHER;
+}
+
 static int begin_pass(void)
 {
 	if (g_in_pass)
@@ -1975,9 +2157,14 @@ static int begin_pass(void)
 			g_rt->depth_seen = depth;
 	}
 	g_pending_clear = 0;
-	if (g_pass_next >= 0)
-		g_pass_ts = ts_begin(g_cb, g_pass_next), g_pass_next = -1;
+	if (g_pass_next >= 0) {
+		g_pass_ts = ts_begin(g_cb, g_pass_next);
+		g_pass_next = -1;
+	} else if (gfx_tracing && gfx_pass_timing_on()) {
+		g_pass_ts = ts_begin(g_cb, game_pass());
+	}
 	vkCmdBeginRendering(g_cb, &ri);
+	gfx_trace.passes++;
 	g_in_pass = 1;
 	g_bound = VK_NULL_HANDLE, g_dyn.valid = 0;
 	g_rt->used = g_serial, g_rt->rec = g_cb_index;
@@ -2989,6 +3176,7 @@ static void scene_mips(const GfxDraw *d)
 			vkCmdBlitImage(g_cb, t->img, VK_IMAGE_LAYOUT_GENERAL,
 				       t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
 				       VK_FILTER_LINEAR);
+			gfx_trace.blits++;
 			full_barrier(g_cb); /* the next level reads this one */
 		}
 		g_dirty = 1;
@@ -3601,10 +3789,14 @@ void gfx_draw(const GfxDraw *d)
 	if (!g_dev || !d->count)
 		return;
 	uint64_t t0 = gfx_profiling ? gfx_now_ns() : 0;
+
+	gfx_cpu_enter(GFX_CPU_ENCODE);
 	scene_mips(d);
 	if (g_gt_on > 0 && d->site != g_gt_last)
 		gt_mark(d->site);
 	draw_encode(d);
+	gfx_trace.draws++;
+	gfx_cpu_leave(GFX_CPU_ENCODE);
 	if (g_gt_on > 0 && g_gt[g_frame].n)
 		g_gt[g_frame].draws[g_gt[g_frame].n - 1]++;
 	if (gfx_profiling)
@@ -4796,6 +4988,7 @@ static void image_copy(GfxTex *src, GfxTex *dst, VkImageAspectFlags aspect)
 	c.extent = (VkExtent3D){ src->w, src->h, 1 };
 	vkCmdCopyImage(g_cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img,
 		       VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+	gfx_trace.blits++;
 	src->used = dst->used = g_serial;
 	src->rec = dst->rec = g_cb_index;
 }
@@ -4835,6 +5028,7 @@ static int pass_open2(GfxTex *t, GfxTex *t2, uint32_t layer, uint32_t level,
 		ri.colorAttachmentCount = t2 ? 2 : 1, ri.pColorAttachments = a;
 	int ts = ts_begin(g_cb, pass);
 	vkCmdBeginRendering(g_cb, &ri);
+	gfx_trace.passes++;
 	VkViewport all = { 0, 0, (float)tw, (float)th, 0, 1 };
 	VkRect2D sc = { { 0, 0 }, { tw, th } };
 	vkCmdSetViewport(g_cb, 0, 1, v ? v : &all);
@@ -5560,6 +5754,7 @@ static uint32_t sun_draw(GfxTex *target, GfxTex *col, const float *invP,
 	}
 	int ts = ts_begin(cb, GFX_PASS_SUN);
 	vkCmdBeginRendering(cb, &ri);
+	gfx_trace.passes++;
 	/*
 	 * y up, as the draws' (set_viewport): the map's rows as sun_look reads
 	 * them
@@ -8390,6 +8585,9 @@ static uint32_t shadow_zone(const GfxShadowFrame *f, uint32_t c, uint32_t first,
 			    uint32_t n, VkDescriptorBufferInfo wb, int next)
 {
 	int ts = shadow_pass_begin(g_shd.zmap, c, GFX_PASS_SHADOW_ZONE, next);
+
+	if (ts >= 0 && c < GFX_SHADOW_CASCADES)
+		g_ts_casc[g_frame][ts] = (uint8_t)c;
 	Cast ct = { { { 0 } } };
 
 	if (f->nitem && f->nworld && n && first < f->nitem) {
@@ -8633,7 +8831,16 @@ static void shadow_frame_end(void)
 		0; /* (the handles were the frame's: the next takes its own) */
 }
 
+static void shadow_begin(const GfxShadowFrame *f);
+
 void gfx_shadow_begin(const GfxShadowFrame *f)
+{
+	gfx_cpu_enter(GFX_CPU_WORLD);
+	shadow_begin(f);
+	gfx_cpu_leave(GFX_CPU_WORLD);
+}
+
+static void shadow_begin(const GfxShadowFrame *f)
 {
 	g_shd.on = 0;
 	if (!g_dev || !f)
@@ -8932,6 +9139,14 @@ static struct {
 	void *nl_host_p;
 	uint8_t nl_host_valid[FRAMES];
 	uint32_t nl_last;
+	struct {
+		VkBuffer ps, pc;
+		VmaAllocation psm, pcm;
+		void *psp, *pcp;
+		uint32_t np;
+		int32_t dims[3], base[3];
+		int valid;
+	} rb_trace[FRAMES];
 	int clear; /* ps, pc and nl zeroed before the next update */
 	uint32_t quality, stride;
 	uint32_t failed; /* qualities that failed, a bit each: not retried */
@@ -9449,6 +9664,8 @@ static void ao_make(GfxTex *color)
 	memcpy(g_sao.made_vp, vpm, 64);
 	memcpy(g_sao.made_view, g_sao.vp, sizeof g_sao.vp);
 	g_sao.made = g_serial;
+	if (gfx_tracing)
+		gfx_trace.scene.ao_ran = 1.0f;
 	/* What the next frame's shading reads */
 	AoShadeU *s = &g_sao.su;
 	memcpy(s->pvp, vpm, 64);
@@ -10129,6 +10346,9 @@ static uint32_t world_fx(WorldFx *x, const GfxWorldFrame *f, GfxTex *depth,
 	if (f)
 		ao_note(f, depth);
 	int ao = ao_uniforms(&x->abi);
+
+	if (f && gfx_tracing && (ao || isnan(gfx_trace.scene.ao_bound)))
+		gfx_trace.scene.ao_bound = (float)ao;
 	int spec = spec_uniforms(shadow && pixel, &x->pbi);
 	int lamps = pixel && lamps_bind(&x->lb, f ? f->view : NULL,
 					f ? f->proj : NULL, f ? f->vp : NULL);
@@ -10151,7 +10371,18 @@ static uint32_t world_fx(WorldFx *x, const GfxWorldFrame *f, GfxTex *depth,
 	return nw;
 }
 
+static int world_draw(const GfxWorldFrame *f);
+
 int gfx_world_draw(const GfxWorldFrame *f)
+{
+	gfx_cpu_enter(GFX_CPU_WORLD);
+	int r = world_draw(f);
+
+	gfx_cpu_leave(GFX_CPU_WORLD);
+	return r;
+}
+
+static int world_draw(const GfxWorldFrame *f)
 {
 	if (!g_dev || !f->nitem || !world_init())
 		return 0;
@@ -10296,7 +10527,18 @@ int gfx_chars_env(void)
 {
 	return 0;
 } /* (its environment-mapped meshes the game's) */
+static int chars_draw(const GfxCharFrame *f);
+
 int gfx_chars_draw(const GfxCharFrame *f)
+{
+	gfx_cpu_enter(GFX_CPU_WORLD);
+	int r = chars_draw(f);
+
+	gfx_cpu_leave(GFX_CPU_WORLD);
+	return r;
+}
+
+static int chars_draw(const GfxCharFrame *f)
 {
 	if (!g_dev || !f->nitem || !f->nbones || !world_init())
 		return 0;
@@ -11393,6 +11635,17 @@ static void gi_preset(uint32_t q, int32_t d[3], float *sp, uint32_t *rays,
 		*hyst = powf(*hyst, (float)*stride / (float)base);
 }
 
+static void gi_trace_free(void)
+{
+	for (int i = 0; i < FRAMES; ++i) {
+		trash(2, (uint64_t)(uintptr_t)g_gi.rb_trace[i].ps,
+		      g_gi.rb_trace[i].psm);
+		trash(2, (uint64_t)(uintptr_t)g_gi.rb_trace[i].pc,
+		      g_gi.rb_trace[i].pcm);
+		memset(&g_gi.rb_trace[i], 0, sizeof(g_gi.rb_trace[i]));
+	}
+}
+
 static void gi_probes_free(void)
 {
 	gfx_tex_destroy(g_gi.irr), gfx_tex_destroy(g_gi.dis);
@@ -11407,6 +11660,7 @@ static void gi_probes_free(void)
 	}
 	memset(g_gi.nl_host_valid, 0, sizeof(g_gi.nl_host_valid));
 	g_gi.nl_last = 0;
+	gi_trace_free();
 }
 
 static int gi_probes_make(uint32_t q);
@@ -11456,12 +11710,14 @@ static int gi_probes_make(uint32_t q)
 			    (uint32_t)d[2] * (GI_DIS + 2), 0);
 	const VkBufferUsageFlags SB = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 				      VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	const VkBufferUsageFlags PS_U = SB | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 	const VkBufferUsageFlags NLU = SB |
 				       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
 				       VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 
-	if (!g_gi.irr || !g_gi.dis || rt_buffer(&g_gi.ps, np * 4, SB, 0) < 0 ||
-	    rt_buffer(&g_gi.pc, np * 16, SB, 0) < 0 ||
+	if (!g_gi.irr || !g_gi.dis ||
+	    rt_buffer(&g_gi.ps, np * 4, PS_U, 0) < 0 ||
+	    rt_buffer(&g_gi.pc, np * 16, PS_U, 0) < 0 ||
 	    rt_buffer(&g_gi.rb, (VkDeviceSize)nrb * rays * 16, SB, 0) < 0 ||
 	    rt_buffer(&g_gi.nl, (VkDeviceSize)(GI_NL_LIST + np) * 4, NLU, 0) <
 		    0 ||
@@ -11659,6 +11915,8 @@ static void gi_update(VkCommandBuffer cb, const GiU *u, uint32_t slots,
 	}
 }
 
+static void gi_trace_copy(VkCommandBuffer cb, const GiU *u);
+
 void gfx_gi_frame(const GfxGiFrame *f)
 {
 	g_gi.on = 0;
@@ -11853,10 +12111,113 @@ void gfx_gi_frame(const GfxGiFrame *f)
 			gi_update(cb, u, slots, 0, &pd);
 		}
 		ts_end(cb, ts);
+		if (gfx_tracing)
+			gi_trace_copy(cb, u);
 		g_gi.irr->used = g_gi.dis->used = zm->used = g_serial;
 		g_gi.irr->rec = g_gi.dis->rec = zm->rec = g_cb_index;
 	}
 	g_gi.on = 1;
+}
+
+/*
+ * Copies probe state and cell coords to a host readback buffer while tracing,
+ * read once the slot completes in frame_begin (gi_trace_read).
+ */
+static void gi_trace_copy(VkCommandBuffer cb, const GiU *u)
+{
+	uint32_t np = (uint32_t)u->dims[3];
+
+	if (!np)
+		return;
+	int slot = (int)g_frame;
+
+	if (!g_gi.rb_trace[slot].ps || g_gi.rb_trace[slot].np < np) {
+		trash(2, (uint64_t)(uintptr_t)g_gi.rb_trace[slot].ps,
+		      g_gi.rb_trace[slot].psm);
+		trash(2, (uint64_t)(uintptr_t)g_gi.rb_trace[slot].pc,
+		      g_gi.rb_trace[slot].pcm);
+		memset(&g_gi.rb_trace[slot], 0, sizeof(g_gi.rb_trace[slot]));
+		if (!host_buffer((VkDeviceSize)np * 4,
+				 VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1,
+				 &g_gi.rb_trace[slot].ps,
+				 &g_gi.rb_trace[slot].psm,
+				 &g_gi.rb_trace[slot].psp) ||
+		    !host_buffer((VkDeviceSize)np * 16,
+				 VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1,
+				 &g_gi.rb_trace[slot].pc,
+				 &g_gi.rb_trace[slot].pcm,
+				 &g_gi.rb_trace[slot].pcp)) {
+			trash(2, (uint64_t)(uintptr_t)g_gi.rb_trace[slot].ps,
+			      g_gi.rb_trace[slot].psm);
+			trash(2, (uint64_t)(uintptr_t)g_gi.rb_trace[slot].pc,
+			      g_gi.rb_trace[slot].pcm);
+			memset(&g_gi.rb_trace[slot], 0,
+			       sizeof(g_gi.rb_trace[slot]));
+			return;
+		}
+		g_gi.rb_trace[slot].np = np;
+	}
+	VkBufferCopy cp_ps = { 0, 0, (VkDeviceSize)np * 4 };
+	VkBufferCopy cp_pc = { 0, 0, (VkDeviceSize)np * 16 };
+
+	vkCmdCopyBuffer(cb, g_gi.ps.b, g_gi.rb_trace[slot].ps, 1, &cp_ps);
+	vkCmdCopyBuffer(cb, g_gi.pc.b, g_gi.rb_trace[slot].pc, 1, &cp_pc);
+	VkMemoryBarrier m = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+
+	m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	m.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &m, 0, NULL, 0,
+			     NULL);
+	memcpy(g_gi.rb_trace[slot].dims, u->dims,
+	       sizeof(g_gi.rb_trace[slot].dims));
+	memcpy(g_gi.rb_trace[slot].base, u->base,
+	       sizeof(g_gi.rb_trace[slot].base));
+	g_gi.rb_trace[slot].valid = 1;
+}
+
+/*
+ * Counts cold and young probes from the slot's finished readback buffer.
+ * Trails the GPU by FRAMES frames because PS and PC stay device-local.
+ */
+static void gi_trace_read(uint32_t slot)
+{
+	if (!g_gi.rb_trace[slot].valid)
+		return;
+	g_gi.rb_trace[slot].valid = 0;
+	if (!gfx_tracing || !g_gi.rb_trace[slot].psp ||
+	    !g_gi.rb_trace[slot].pcp)
+		return;
+	vmaInvalidateAllocation(g_vma, g_gi.rb_trace[slot].psm, 0,
+				VK_WHOLE_SIZE);
+	vmaInvalidateAllocation(g_vma, g_gi.rb_trace[slot].pcm, 0,
+				VK_WHOLE_SIZE);
+	const uint32_t *ps = (const uint32_t *)g_gi.rb_trace[slot].psp;
+	const int32_t *pc = (const int32_t *)g_gi.rb_trace[slot].pcp;
+	const int32_t *d = g_gi.rb_trace[slot].dims;
+	const int32_t *b = g_gi.rb_trace[slot].base;
+	uint32_t cold = 0, young = 0;
+
+	for (int32_t z = d[2] / 4; z < d[2] - d[2] / 4; ++z)
+		for (int32_t y = d[1] / 4; y < d[1] - d[1] / 4; ++y)
+			for (int32_t x = d[0] / 4; x < d[0] - d[0] / 4; ++x) {
+				int32_t c[3] = { b[0] + x, b[1] + y, b[2] + z };
+				uint32_t l = 0;
+
+				for (int a = 2; a >= 0; --a)
+					l = l * (uint32_t)d[a] +
+					    (uint32_t)(((c[a] % d[a]) + d[a]) %
+						       d[a]);
+				const int32_t *p = pc + 4 * l;
+
+				if (p[0] != c[0] || p[1] != c[1] ||
+				    p[2] != c[2] || !p[3] || !(ps[l] & 1u))
+					++cold;
+				else if ((ps[l] >> 8) < 3)
+					++young;
+			}
+	gfx_trace.scene.gi_cold = (float)cold;
+	gfx_trace.scene.gi_young = (float)young;
 }
 
 /*
@@ -11999,6 +12360,7 @@ static int rt_capture(const float *invP, const float *view, const float *cam)
 	ri.renderArea.extent = (VkExtent2D){ 1, 1 };
 	ri.layerCount = 1;
 	vkCmdBeginRendering(cb, &ri);
+	gfx_trace.passes++;
 	VkViewport v = { 0, 0, 1, 1, 0, 1 };
 	VkRect2D sc = { { 0, 0 }, { 1, 1 } };
 	vkCmdSetViewport(cb, 0, 1, &v);
@@ -12334,6 +12696,7 @@ static void rt_pass(GfxTex *target, int load, VkPipeline p, const float *vp,
 	ri.pColorAttachments = &ca;
 	int ts = ts_begin(cb, g_pass);
 	vkCmdBeginRendering(cb, &ri);
+	gfx_trace.passes++;
 	VkViewport v = vp ? (VkViewport){ vp[0], vp[1], vp[2], vp[3], 0, 1 } :
 			    (VkViewport){ 0, 0, (float)tw, (float)th, 0, 1 };
 	VkRect2D sc = { { 0, 0 }, { tw, th } };
@@ -13429,7 +13792,7 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	VkSampler ns[3] = { g_near_samp, VK_NULL_HANDLE, VK_NULL_HANDLE };
 	float fv[4] = { vx, vy, vw, vh };
 	post_pass_x(ct, NULL, 1, pipe, fv, &u, sizeof u, in, ns, 1,
-		    GFX_PASS_POST_SHAFTS);
+		    GFX_PASS_POST_FOG);
 }
 
 /*
@@ -13503,6 +13866,9 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 			 fmaxf(g_fxs.shafts_density, 0.0f),
 		u.p[1] = fmaxf(g_fxs.fog_thin, 0.0f);
 	int vol = fog_volume_on();
+	/* with the shafts off, the march is the fog volume alone */
+	int tag = g_fxs.post_shafts > 0.0f ? GFX_PASS_POST_SHAFTS :
+					     GFX_PASS_POST_FOG;
 	if (vol) {
 		/*
 		 * The fog volume: the air's own light, the ground fog's drift,
@@ -13576,11 +13942,11 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 	GfxTex *march_in[3] = { depth, g_shd.zmap, NULL };
 	VkSampler march_s[3] = { g_near_samp, g_cmp_samp, VK_NULL_HANDLE };
 	post_pass_x(g_post.sh, g_post.sht, 0, g_post.smarch, lv, &u, sizeof u,
-		    march_in, march_s, 1, GFX_PASS_POST_SHAFTS);
+		    march_in, march_s, 1, tag);
 	GfxTex *res_in[3] = { depth, g_post.sh, prev };
 	VkSampler res_s[3] = { g_near_samp, g_near_samp, VK_NULL_HANDLE };
 	post_pass(out, 0, g_post.sresolve, lv, &u, sizeof u, res_in, res_s,
-		  GFX_PASS_POST_SHAFTS);
+		  tag);
 	GfxTex *comp_in[3] = { depth, out, g_post.sht };
 	VkSampler comp_s[3] = { g_near_samp, g_near_samp, g_near_samp };
 	float fv[4] = { vx, vy, vw, vh };
@@ -13590,7 +13956,7 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 								 FP_SHAFT_COMP);
 	if (comp)
 		post_pass(color, 1, comp, fv, &u, sizeof u, comp_in, comp_s,
-			  GFX_PASS_POST_SHAFTS);
+			  tag);
 	g_post.shist_at ^= 1, g_post.sh_serial = g_serial;
 	memcpy(g_post.sh_pvp, VP, 64), memcpy(g_post.sh_pcam, u.cam, 12);
 }
@@ -13644,6 +14010,7 @@ static int post_glow(GfxTex *color)
 	}
 	int ts = ts_begin(cb, GFX_PASS_POST_BLOOM);
 	vkCmdBeginRendering(cb, &ri);
+	gfx_trace.passes++;
 	vkCmdSetStencilTestEnable(cb, VK_FALSE);
 	vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
 			  VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
@@ -14030,6 +14397,7 @@ static void hdr_tone(GfxTex *color, const GfxScene *s)
 	int ts = ts_begin(g_cb, GFX_PASS_HDR);
 	vkCmdCopyImage(g_cb, color->img, VK_IMAGE_LAYOUT_GENERAL,
 		       g_hdr.src->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+	gfx_trace.blits++;
 	ts_end(g_cb, ts);
 	g_dirty = 1;
 	PostU u;
@@ -14072,6 +14440,8 @@ static void scene_fx(GfxTex *color, const GfxScene *s);
 static struct {
 	GfxTex *world;
 	uint32_t vw, vh; /* the scene's viewport within it, from its corner */
+	uint32_t in_w, in_h, out_w, out_h; /* last FSR upscale dimensions */
+	uint64_t used_serial; /* frame FSR last ran */
 	VkPipeline easu, rcas;
 	VkFormat fmt;
 	GfxTex *a, *b;
@@ -14080,8 +14450,10 @@ static struct {
 
 static void fsr_forget(const GfxTex *t)
 {
-	if (g_fsr.world == t)
+	if (g_fsr.world == t) {
 		g_fsr.world = NULL;
+		g_fsr.vw = g_fsr.vh = 0;
+	}
 }
 
 static VkImageView fsr_view(GfxTex *t, const uint32_t vp[6])
@@ -14146,13 +14518,18 @@ static VkImageView fsr_view(GfxTex *t, const uint32_t vp[6])
 	fx_uniforms(&u);
 	uint32_t mip_in = g_fx.mip_in;
 	g_fx.mip_in = 0;
-	g_pass = GFX_PASS_COMP;
+	g_pass = GFX_PASS_UPSCALE;
 	float ov[4] = { 0, 0, (float)ow, (float)oh };
 	fx_pass(g_fsr.a, 0, 0, g_fsr.easu, ov, &t->view, 1, NULL, NULL);
 	if (rcas)
 		fx_pass(g_fsr.b, 0, 0, g_fsr.rcas, ov, &g_fsr.a->view, 1, NULL,
 			NULL);
 	g_fx.mip_in = mip_in;
+	g_fsr.in_w = cw;
+	g_fsr.in_h = ch;
+	g_fsr.out_w = ow;
+	g_fsr.out_h = oh;
+	g_fsr.used_serial = g_serial;
 	GfxTex *out = rcas ? g_fsr.b : g_fsr.a;
 	return out->view;
 }
@@ -14224,6 +14601,8 @@ void gfx_scene_done(GfxTex *color, const GfxScene *s)
 			   color->h;
 	hdr_update(color);
 	ao_make(color); /* scene AO for the next frame's zone and characters */
+	if (gfx_tracing && isnan(gfx_trace.scene.ao_ran))
+		gfx_trace.scene.ao_ran = 0.0f;
 	if (g_fxs.fx != 0.0f)
 		scene_fx(color, s);
 	scene_fog(color, s);
@@ -14232,6 +14611,7 @@ void gfx_scene_done(GfxTex *color, const GfxScene *s)
 		     s); /* (the lamps' glows among them, ahead of the bloom) */
 	hdr_tone(color, s);
 	scene_aa(color, s);
+	g_scene_done_serial = g_serial + 1;
 }
 
 /*
@@ -15048,6 +15428,53 @@ static void swap_destroy(void)
 	g_swap_count = 0;
 }
 
+/*
+ * Pending presents queued with VK_GOOGLE_display_timing, matched by
+ * presentID when vkGetPastPresentationTimingGOOGLE reports actualPresentTime
+ * (on CLOCK_MONOTONIC, rt_monotonic_ns's clock).
+ */
+#define TIMING_RING 64
+struct present_rec {
+	uint32_t id;
+	uint32_t tag;
+	uint64_t called_ns;
+	uint64_t wait_ns;
+	uint64_t desired_ns;
+};
+static struct present_rec g_precs[TIMING_RING];
+static uint32_t g_prec_at;
+static uint32_t g_present_id;
+static int g_can_hold;
+static uint32_t g_hold_reports;
+static uint32_t g_hold_early;
+static uint32_t g_hold_asked;
+static uint64_t g_hold_asked_since;
+static uint64_t g_last_present_ns;
+static int g_holds_broken;
+
+static int timing_has_pending(void)
+{
+	for (uint32_t i = 0; i < TIMING_RING; ++i)
+		if (g_precs[i].id)
+			return 1;
+	return 0;
+}
+
+static void timing_reset_swap(void)
+{
+	memset(g_precs, 0, sizeof(g_precs));
+	g_prec_at = 0;
+	g_can_hold = 0;
+	g_hold_reports = 0;
+	g_hold_early = 0;
+	g_hold_asked = 0;
+	g_hold_asked_since = 0;
+	g_last_present_ns = 0;
+	gfx_present_holds = 0;
+}
+
+static void timing_collect(void);
+
 static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
 {
 	if (v < lo)
@@ -15061,9 +15488,12 @@ static void surface_drop(void)
 {
 	if (g_swap) {
 		vkDeviceWaitIdle(g_dev);
+		if (gfx_tracing || timing_has_pending())
+			timing_collect();
 		swap_destroy();
 		vkDestroySwapchainKHR(g_dev, g_swap, NULL);
 		g_swap = VK_NULL_HANDLE;
+		timing_reset_swap();
 	}
 	if (g_surface) {
 		vkDestroySurfaceKHR(g_inst, g_surface, NULL);
@@ -15149,6 +15579,8 @@ static int swap_create(void)
 	if (cr != VK_SUCCESS) {
 		if (cr == VK_ERROR_SURFACE_LOST_KHR || recreated)
 			surface_backoff();
+		g_can_hold = 0;
+		gfx_present_holds = 0;
 		return 0;
 	}
 	int pw = 0, ph = 0;
@@ -15156,20 +15588,28 @@ static int swap_create(void)
 	if (g_window)
 		SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
 	VkExtent2D ext = caps.currentExtent;
-
 	if (ext.width == 0xFFFFFFFFu) {
-		if (pw <= 0 || ph <= 0)
+		if (pw <= 0 || ph <= 0) {
+			g_can_hold = 0;
+			gfx_present_holds = 0;
 			return 0; /* minimized or not yet configured */
+		}
 		ext = (VkExtent2D){ (uint32_t)pw, (uint32_t)ph };
 	}
-	if (!ext.width || !ext.height)
+	if (!ext.width || !ext.height) {
+		g_can_hold = 0;
+		gfx_present_holds = 0;
 		return 0; /* minimized */
+	}
 	ext.width = clamp_u32(ext.width, caps.minImageExtent.width,
 			      caps.maxImageExtent.width);
 	ext.height = clamp_u32(ext.height, caps.minImageExtent.height,
 			       caps.maxImageExtent.height);
-	if (!ext.width || !ext.height)
+	if (!ext.width || !ext.height) {
+		g_can_hold = 0;
+		gfx_present_holds = 0;
 		return 0;
+	}
 	uint32_t nf = 0;
 	vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys, g_surface, &nf, NULL);
 	VkSurfaceFormatKHR *fs =
@@ -15223,13 +15663,17 @@ static int swap_create(void)
 	ci.presentMode = mode;
 	ci.clipped = VK_TRUE;
 	ci.oldSwapchain = g_swap;
-	if (g_swap)
+	if (g_swap) {
 		vkDeviceWaitIdle(g_dev);
+		if (gfx_tracing || timing_has_pending())
+			timing_collect();
+	}
 	VkSwapchainKHR sc = VK_NULL_HANDLE;
 	VkResult r = vkCreateSwapchainKHR(g_dev, &ci, NULL, &sc);
 	swap_destroy();
 	if (g_swap)
 		vkDestroySwapchainKHR(g_dev, g_swap, NULL);
+	timing_reset_swap();
 	g_swap = sc;
 	if (r != VK_SUCCESS) {
 		g_swap = VK_NULL_HANDLE;
@@ -15289,6 +15733,11 @@ static int swap_create(void)
 		g_present_pipe_format = g_swap_format;
 	}
 	g_swap_stale = 0;
+	g_can_hold = g_has_timing && mode == VK_PRESENT_MODE_FIFO_KHR &&
+		     !g_holds_broken;
+	gfx_present_holds = 0;
+	gfx_trace.out_w = ext.width;
+	gfx_trace.out_h = ext.height;
 	fprintf(stderr, "[recomp] gfx: swapchain %ux%u, %u images, %s\n",
 		ext.width, ext.height, g_swap_count,
 		mode == VK_PRESENT_MODE_FIFO_KHR    ? "vsync" :
@@ -15372,19 +15821,97 @@ static uint32_t g_steady; /* images in a row since one timed out */
 static VkResult g_acquire_failed =
 	VK_SUCCESS; /* last acquire error logged, until an image comes */
 
-/*
- * For a frame trace: the presents the display has shown since the last call.
- * actualPresentTime is on CLOCK_MONOTONIC, rt_monotonic_ns's clock here.
- */
-static void trace_shown(void)
+static int timing_clock_ok(uint64_t called_ns, uint64_t shown, uint64_t now)
 {
-	VkPastPresentationTimingGOOGLE past[8];
-	uint32_t n = 8;
+	if (shown < called_ns || shown - called_ns >= 5000000000ull)
+		return 0;
+	if (shown > now && shown - now > 100000000ull)
+		return 0;
+	return 1;
+}
 
-	if (vkGetPastPresentationTimingGOOGLE(g_dev, g_swap, &n, past) < 0)
+/*
+ * Enables holds only after matched past-timing reports prove the WSI delivers
+ * CLOCK_MONOTONIC timestamps, and turns them off if held presents land early.
+ */
+static void timing_note_report(uint64_t desired_ns, uint64_t shown)
+{
+	if (desired_ns) {
+		g_hold_asked_since = 0;
+		g_hold_asked = 0;
+		if (!gfx_present_holds)
+			return;
+		if ((int64_t)(desired_ns - shown) > 1000000ll) {
+			if (++g_hold_early >= 3) {
+				gfx_present_holds = 0;
+				g_holds_broken = 1;
+				g_can_hold = 0;
+				fprintf(stderr,
+					"[recomp] gfx: display timing did not hold desiredPresentTime; disabling present holds\n");
+			}
+		} else {
+			g_hold_early = 0;
+		}
 		return;
-	for (uint32_t i = 0; i < n; ++i)
-		gfx_trace_shown(past[i].actualPresentTime, 0);
+	}
+	if (!gfx_present_holds && g_can_hold && !g_holds_broken &&
+	    ++g_hold_reports >= 3)
+		gfx_present_holds = 1;
+}
+
+static int timing_match_report(uint32_t id, uint64_t shown, uint64_t now)
+{
+	if (!id)
+		return 0;
+	for (uint32_t j = 0; j < TIMING_RING; ++j) {
+		struct present_rec *pr = &g_precs[j];
+
+		if (pr->id != id)
+			continue;
+		if (shown && timing_clock_ok(pr->called_ns, shown, now)) {
+			if (gfx_tracing)
+				gfx_trace_shown(shown, 0);
+			timing_note_report(pr->desired_ns, shown);
+			if (pr->tag)
+				gfx_shown_report(pr->tag, pr->called_ns,
+						 pr->wait_ns, shown);
+		}
+		pr->id = 0;
+		pr->tag = 0;
+		pr->desired_ns = 0;
+		return 1;
+	}
+	return 0;
+}
+
+static void timing_collect(void)
+{
+	if (!g_has_timing || !g_swap)
+		return;
+	uint64_t now = gfx_now_ns();
+
+	for (;;) {
+		VkPastPresentationTimingGOOGLE past[16];
+		uint32_t n = 16;
+		VkResult r = vkGetPastPresentationTimingGOOGLE(g_dev, g_swap,
+							       &n, past);
+
+		if (r != VK_SUCCESS && r != VK_INCOMPLETE)
+			return;
+		for (uint32_t i = 0; i < n; ++i) {
+			uint64_t shown = past[i].actualPresentTime;
+
+			if (timing_match_report(past[i].presentID, shown, now))
+				continue;
+			if (!shown || !gfx_tracing)
+				continue;
+			if (shown <= now ? now - shown < 5000000000ull :
+					   shown - now <= 100000000ull)
+				gfx_trace_shown(shown, 0);
+		}
+		if (r != VK_INCOMPLETE || !n)
+			break;
+	}
 }
 
 /*
@@ -15402,13 +15929,24 @@ static int present_to_window(GfxTex *bb)
 	frame_begin();
 	Frame *f = &g_frames[g_frame];
 	uint32_t idx = 0;
-	uint64_t t0 = gfx_profiling || gfx_tracing ? gfx_now_ns() : 0;
+	uint32_t tag = gfx_present_tag;
+	uint64_t at = gfx_present_at_ns;
+	int want_timing = g_has_timing && (tag != 0 || gfx_tracing);
+	int timed = want_timing || gfx_profiling || gfx_tracing;
+	uint64_t asked = timed ? gfx_now_ns() : 0;
+
+	gfx_cpu_enter(GFX_CPU_ACQUIRE);
+	++gfx_trace.presented;
 	VkResult r = vkAcquireNextImageKHR(g_dev, g_swap, ACQUIRE_TIMEOUT_NS,
 					   f->acquired, VK_NULL_HANDLE, &idx);
+	gfx_cpu_leave(GFX_CPU_ACQUIRE);
+	uint64_t acquired_at = timed ? gfx_now_ns() : 0;
+	uint64_t wait_ns = acquired_at >= asked ? acquired_at - asked : 0;
+
 	if (gfx_profiling)
-		g_prof.acquire_ns += gfx_now_ns() - t0;
+		g_prof.acquire_ns += wait_ns;
 	if (gfx_tracing)
-		gfx_trace.acquire_ns += gfx_now_ns() - t0;
+		gfx_trace.acquire_ns += wait_ns;
 	if (r == VK_ERROR_OUT_OF_DATE_KHR) {
 		g_swap_stale = 1;
 		return 0;
@@ -15421,6 +15959,9 @@ static int present_to_window(GfxTex *bb)
 				"[recomp] gfx: no image from the window in %llu ms: frames go unshown until it gives one\n",
 				ACQUIRE_TIMEOUT_NS / 1000000);
 		g_steady = 0;
+		g_hold_asked = 0;
+		g_hold_asked_since = 0;
+		g_last_present_ns = 0;
 		return 0;
 	}
 	if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
@@ -15439,6 +15980,9 @@ static int present_to_window(GfxTex *bb)
 			g_acquire_failed = r;
 		}
 		g_steady = 0;
+		g_hold_asked = 0;
+		g_hold_asked_since = 0;
+		g_last_present_ns = 0;
 		return 0;
 	}
 	if (g_acquire_failed != VK_SUCCESS) {
@@ -15453,6 +15997,8 @@ static int present_to_window(GfxTex *bb)
 			"[recomp] gfx: images from the window again, after %u acquires timed out\n",
 			g_timeouts),
 			g_timeouts = 0;
+	gfx_trace.out_w = g_swap_extent.width;
+	gfx_trace.out_h = g_swap_extent.height;
 	gpu_sync();
 	VkCommandBuffer cb = g_cb;
 	image_barrier(cb, g_swap_images[idx], VK_IMAGE_LAYOUT_UNDEFINED,
@@ -15474,6 +16020,7 @@ static int present_to_window(GfxTex *bb)
 	ri.pColorAttachments = &ca;
 	int ts = ts_begin(cb, GFX_PASS_PRESENT);
 	vkCmdBeginRendering(cb, &ri);
+	gfx_trace.passes++;
 	VkViewport vp = {
 		0, 0, (float)g_swap_extent.width, (float)g_swap_extent.height,
 		0, 1
@@ -15511,10 +16058,6 @@ static int present_to_window(GfxTex *bb)
 		draw_overlay(cb, g_swap_extent.width, g_swap_extent.height);
 	vkCmdEndRendering(cb);
 	ts_end(cb, ts);
-	if (g_ts_state[g_frame] == 1)
-		vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-				    g_ts_pool[g_frame], TS_FRAME + 1),
-			g_ts_state[g_frame] = 2;
 	image_barrier(cb, g_swap_images[idx],
 		      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -15531,13 +16074,24 @@ static int present_to_window(GfxTex *bb)
 	pi.swapchainCount = 1;
 	pi.pSwapchains = &g_swap;
 	pi.pImageIndices = &idx;
-	static uint32_t present_id;
-	VkPresentTimeGOOGLE when = { ++present_id, 0 };
+	VkPresentTimeGOOGLE when = { 0, 0 };
 	VkPresentTimesInfoGOOGLE times = {
 		VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, NULL, 1, &when
 	};
-	if (g_has_timing && gfx_tracing)
+	uint64_t present_now = 0;
+
+	if (want_timing) {
+		present_now = gfx_now_ns();
+		if (!++g_present_id)
+			++g_present_id;
+		when.presentID = g_present_id;
+		when.desiredPresentTime =
+			gfx_present_holds && at &&
+					(int64_t)(at - present_now) > 0 ?
+				at :
+				0;
 		pi.pNext = &times;
+	}
 	r = vkQueuePresentKHR(g_queue, &pi);
 	if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
 		g_swap_stale = 1;
@@ -15552,17 +16106,58 @@ static int present_to_window(GfxTex *bb)
 	} else if (g_present_failed != VK_SUCCESS) {
 		g_present_failed = VK_SUCCESS;
 	}
-	if (g_has_timing && gfx_tracing)
-		trace_shown();
+	if (want_timing && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) {
+		struct present_rec *pr = &g_precs[g_prec_at++ % TIMING_RING];
+
+		if (g_last_present_ns && present_now > g_last_present_ns &&
+		    present_now - g_last_present_ns > 500000000ull) {
+			g_hold_asked = 0;
+			g_hold_asked_since = 0;
+		}
+		g_last_present_ns = present_now;
+		pr->id = when.presentID;
+		pr->tag = tag;
+		pr->called_ns = acquired_at;
+		pr->wait_ns = wait_ns;
+		pr->desired_ns = when.desiredPresentTime;
+		if (when.desiredPresentTime && ++g_hold_asked >= 3 &&
+		    !g_hold_asked_since)
+			g_hold_asked_since = present_now;
+		timing_collect();
+		if (gfx_present_holds && g_hold_asked >= 3 &&
+		    g_hold_asked_since &&
+		    (int64_t)(gfx_now_ns() - g_hold_asked_since) >=
+			    1000000000ll) {
+			gfx_present_holds = 0;
+			g_holds_broken = 1;
+			g_can_hold = 0;
+			g_hold_asked_since = 0;
+			g_hold_asked = 0;
+			fprintf(stderr,
+				"[recomp] gfx: no display timing reports arrived for held presents; disabling present holds\n");
+		}
+	} else if (!want_timing &&
+		   (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) {
+		g_hold_asked = 0;
+		g_hold_asked_since = 0;
+		g_last_present_ns = 0;
+		if (g_has_timing && timing_has_pending())
+			timing_collect();
+	}
 	return 1;
 }
 
 static void frame_end(void)
 {
+	if (!g_frame_open)
+		frame_begin();
 	casters_clear();
 	glows_clear();
 	if (g_gt_on > 0 && g_cb && g_gt[g_frame].n)
 		gt_mark(GT_END);
+	if (gfx_tracing)
+		g_ts_traced[g_frame] = 1;
+	gfx_trace.pass_timed = g_ts_mask != 0 && gfx_pass_timing_on();
 	submit(0);
 	Frame *f = &g_frames[g_frame];
 	/* nothing of its own: done with what went before */
@@ -15571,6 +16166,7 @@ static void frame_end(void)
 	g_frame_open = 0;
 	g_frame = (g_frame + 1) % FRAMES;
 	g_serial++;
+	gfx_trace.serial = (uint32_t)g_serial;
 }
 
 void gfx_present(GfxTex *bb)
@@ -15580,6 +16176,8 @@ void gfx_present(GfxTex *bb)
 	uint64_t present_start = gfx_profiling || gfx_tracing ? gfx_now_ns() :
 								0;
 	uint64_t acquired = gfx_trace.acquire_ns;
+
+	gfx_cpu_enter(GFX_CPU_PRESENT);
 	g_present_thread = pthread_self();
 	flush_pass();
 	if (g_gt_on > 0)
@@ -15609,15 +16207,37 @@ void gfx_present(GfxTex *bb)
 		cmd();
 		present_to_window(bb);
 	}
+	gfx_present_tag = 0;
+	gfx_present_at_ns = 0;
+	if (g_fsr.used_serial == g_serial) {
+		gfx_trace.world_w = g_fsr.out_w;
+		gfx_trace.world_h = g_fsr.out_h;
+		gfx_trace.drawn_w = g_fsr.in_w;
+		gfx_trace.drawn_h = g_fsr.in_h;
+		gfx_trace.scaler = "FSR 1";
+	} else {
+		int seen = g_scene_done_serial == g_serial + 1;
+
+		gfx_trace.world_w = seen && g_fsr.vw ? g_fsr.vw :
+				    bb		     ? bb->w :
+						       0;
+		gfx_trace.world_h = seen && g_fsr.vh ? g_fsr.vh :
+				    bb		     ? bb->h :
+						       0;
+		gfx_trace.drawn_w = 0;
+		gfx_trace.drawn_h = 0;
+		gfx_trace.scaler = NULL;
+	}
 	fps_tick();
 	fx_reload();
 	frame_end();
 	vk_cache_save();
 	gfx_pass_tick();
-	if (gfx_tracing)
+	gfx_cpu_leave(GFX_CPU_PRESENT);
+	if (gfx_tracing && present_start)
 		gfx_trace.present_ns += gfx_now_ns() - present_start -
 					(gfx_trace.acquire_ns - acquired);
-	if (gfx_profiling)
+	if (gfx_profiling && present_start)
 		prof_frame(present_start);
 }
 
@@ -15801,8 +16421,14 @@ int gfx_init(void *window, int vsync)
 		 * Already up (host64's sign-in screen, on this same window):
 		 * apply the game's present interval.
 		 */
-		if (g_vsync != vsync)
-			g_vsync = vsync, g_swap_stale = 1;
+		if (g_vsync != vsync) {
+			g_vsync = vsync;
+			g_swap_stale = 1;
+			if (!vsync) {
+				g_can_hold = 0;
+				gfx_present_holds = 0;
+			}
+		}
 		return 1;
 	}
 	g_window = (SDL_Window *)window;
@@ -16033,6 +16659,8 @@ int gfx_init(void *window, int vsync)
 		return 0;
 	}
 	volkLoadDevice(g_dev);
+	g_has_timing = g_has_timing &&
+		       vkGetPastPresentationTimingGOOGLE != NULL;
 	vkGetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
 	p_push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(
 		g_dev, "vkCmdPushDescriptorSetKHR");
@@ -16254,6 +16882,8 @@ int gfx_init(void *window, int vsync)
 	}
 	if (g_surface)
 		swap_create();
+	snprintf(gfx_trace.gpu_name, sizeof(gfx_trace.gpu_name), "%s",
+		 g_props.deviceName);
 	fprintf(stderr, "[recomp] gfx: Vulkan %u.%u on %s%s%s\n",
 		VK_API_VERSION_MAJOR(g_props.apiVersion),
 		VK_API_VERSION_MINOR(g_props.apiVersion), g_props.deviceName,
