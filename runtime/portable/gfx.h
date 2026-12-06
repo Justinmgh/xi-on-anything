@@ -15,6 +15,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 
 typedef struct GfxTex GfxTex;
 typedef struct GfxBuf GfxBuf;
@@ -326,6 +327,12 @@ typedef struct GfxDraw {
      * each content of them a number of its own, 0 for one not known; the queue then compares and copies a block
      * only when its version isn't the one the render thread already has */
 	uint32_t u_ver[GFX_NUV];
+	/*
+	 * Monotonic generations from the D3D8 front end (0 when unversioned).
+	 * u_gen bumps on any GfxU change; pipe_gen bumps on vs, fs, or pipe.
+	 */
+	uint64_t u_gen;
+	uint64_t pipe_gen;
 	GfxU u;
 	GfxTex *tex[8];
 	GfxSampler samp[8];
@@ -379,6 +386,10 @@ uint64_t gfx_window_flags(void);
 int gfx_init(void *sdl_window, int vsync);
 /* A window of this many pixels: the back buffer's new size after Reset. */
 void gfx_resize(uint32_t w, uint32_t h);
+#if defined(XI_GFX_VULKAN)
+/* Tears down the swapchain and surface before SDL destroys the window. */
+void gfx_vk_detach_window(void *sdl_window);
+#endif
 
 /* A vertex or index buffer the game fills once and draws many times: kept on the GPU, uploaded
  * whole when it changes (into a fresh buffer when the GPU may still read the old contents). */
@@ -935,20 +946,141 @@ enum {
 	GFX_CPU_MARK_SCENE = -1,
 };
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define GFX_SHOWN_ADD(p) ((uint32_t)_InterlockedExchangeAdd((long *)(p), 1))
+#define GFX_SHOWN_SET(p, v) ((void)_InterlockedExchange((long *)(p), (long)(v)))
+#define GFX_SHOWN_GET(p) ((uint32_t)_InterlockedOr((long *)(p), 0))
+#define GFX_TRACE_LOAD32(p) ((uint32_t)_InterlockedOr((long *)(p), 0))
+#define GFX_TRACE_STORE32(p, v) \
+	((void)_InterlockedExchange((long *)(p), (long)(v)))
+#define GFX_TRACE_ADD32(p, v) \
+	((void)_InterlockedExchangeAdd((long *)(p), (long)(v)))
+#if defined(_M_X64) || defined(_M_ARM64)
+#define GFX_TRACE_LOAD64(p) ((uint64_t)_InterlockedOr64((long long *)(p), 0))
+#define GFX_TRACE_STORE64(p, v) \
+	((void)_InterlockedExchange64((long long *)(p), (long long)(v)))
+#define GFX_TRACE_ADD64(p, v) \
+	((void)_InterlockedExchangeAdd64((long long *)(p), (long long)(v)))
+#else
+#define GFX_TRACE_LOAD64(p) (*(p))
+#define GFX_TRACE_STORE64(p, v) (*(p) = (v))
+#define GFX_TRACE_ADD64(p, v) (*(p) += (v))
+#endif
+#define GFX_TRACE_LOAD_PTR(p) (*(p))
+#define GFX_TRACE_STORE_PTR(p, v) ((void)(*(p) = (v)))
+#else
+#define GFX_SHOWN_ADD(p) __atomic_fetch_add((p), 1u, __ATOMIC_SEQ_CST)
+#define GFX_SHOWN_SET(p, v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
+#define GFX_SHOWN_GET(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
+#define GFX_TRACE_LOAD32(p) __atomic_load_n((p), __ATOMIC_RELAXED)
+#define GFX_TRACE_STORE32(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#define GFX_TRACE_ADD32(p, v) \
+	((void)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
+#if defined(__x86_64__) || defined(__aarch64__) || \
+	defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8)
+#define GFX_TRACE_LOAD64(p) __atomic_load_n((p), __ATOMIC_RELAXED)
+#define GFX_TRACE_STORE64(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#define GFX_TRACE_ADD64(p, v) \
+	((void)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
+#else
+#define GFX_TRACE_LOAD64(p) (*(p))
+#define GFX_TRACE_STORE64(p, v) (*(p) = (v))
+#define GFX_TRACE_ADD64(p, v) (*(p) += (v))
+#endif
+#define GFX_TRACE_LOAD_PTR(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define GFX_TRACE_STORE_PTR(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#endif
+
+static inline uint32_t gfx_f32_bits(float v)
+{
+	uint32_t b;
+
+	memcpy(&b, &v, sizeof(b));
+	return b;
+}
+
+static inline float gfx_bits_f32(uint32_t b)
+{
+	float v;
+
+	memcpy(&v, &b, sizeof(v));
+	return v;
+}
+
+static inline int gfx_bits_isnan(uint32_t b)
+{
+	return (b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0;
+}
+
+static inline void gfx_trace_f32_set(float *p, float v)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+	_InterlockedExchange((long *)p, (long)gfx_f32_bits(v));
+#else
+	__atomic_store(p, &v, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline float gfx_trace_f32_take(float *p)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+	uint32_t old = (uint32_t)_InterlockedExchange((long *)p, 0x7fc00000L);
+
+	return gfx_bits_f32(old);
+#else
+	float nan_v = gfx_bits_f32(0x7fc00000u);
+	float old;
+
+	__atomic_exchange(p, &nan_v, &old, __ATOMIC_ACQ_REL);
+	return old;
+#endif
+}
+
+static inline void gfx_trace_f32_set_if_nan(float *p, float v)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+	uint32_t want = gfx_f32_bits(v);
+
+	for (;;) {
+		uint32_t cur = (uint32_t)_InterlockedOr((long *)p, 0);
+
+		if (!gfx_bits_isnan(cur))
+			return;
+		if ((uint32_t)_InterlockedCompareExchange((long *)p, (long)want,
+							  (long)cur) == cur)
+			return;
+	}
+#else
+	float cur;
+
+	__atomic_load(p, &cur, __ATOMIC_RELAXED);
+	while (gfx_bits_isnan(gfx_f32_bits(cur))) {
+		if (__atomic_compare_exchange(p, &cur, &v, 0, __ATOMIC_ACQ_REL,
+					      __ATOMIC_RELAXED))
+			return;
+	}
+#endif
+}
+
 /* The pointer is read once: another thread can clear it at any time. */
 static inline void gfx_cpu_enter(int part)
 {
-	void (*scope)(int, int) = gfx_trace.scope;
+	if (!GFX_TRACE_LOAD32(&gfx_tracing))
+		return;
+	void (*scope)(int p, int enter) = GFX_TRACE_LOAD_PTR(&gfx_trace.scope);
 
-	if (gfx_tracing && scope)
+	if (scope)
 		scope(part, 1);
 }
 
 static inline void gfx_cpu_leave(int part)
 {
-	void (*scope)(int, int) = gfx_trace.scope;
+	if (!GFX_TRACE_LOAD32(&gfx_tracing))
+		return;
+	void (*scope)(int p, int enter) = GFX_TRACE_LOAD_PTR(&gfx_trace.scope);
 
-	if (gfx_tracing && scope)
+	if (scope)
 		scope(part, 0);
 }
 /*
@@ -968,17 +1100,6 @@ static inline void gfx_cpu_leave(int part)
 extern uint32_t gfx_present_tag;
 extern uint64_t gfx_present_at_ns;
 extern int gfx_present_holds;
-
-#if defined(_MSC_VER) && !defined(__clang__)
-#include <intrin.h>
-#define GFX_SHOWN_ADD(p) ((uint32_t)_InterlockedExchangeAdd((long *)(p), 1))
-#define GFX_SHOWN_SET(p, v) ((void)_InterlockedExchange((long *)(p), (long)(v)))
-#define GFX_SHOWN_GET(p) ((uint32_t)_InterlockedOr((long *)(p), 0))
-#else
-#define GFX_SHOWN_ADD(p) __atomic_fetch_add((p), 1u, __ATOMIC_SEQ_CST)
-#define GFX_SHOWN_SET(p, v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
-#define GFX_SHOWN_GET(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
-#endif
 
 /* The last reports, number n at n % GFX_SHOWN_RING. */
 #define GFX_SHOWN_RING 32
@@ -1043,10 +1164,12 @@ static inline int gfx_shown_take(uint32_t *next, struct gfx_shown *out)
 /* A frame went up on the display at ns, refresh number vblank (0 unknown). */
 static inline void gfx_trace_shown(uint64_t ns, uint32_t vblank)
 {
-	gfx_trace.shown_at[(gfx_trace.shown + 1) % GFX_TRACE_RING] = ns;
-	gfx_trace.shown_ns = ns;
-	gfx_trace.vblank = vblank;
-	gfx_trace.shown++;
+	uint32_t next = GFX_SHOWN_GET(&gfx_trace.shown) + 1;
+
+	GFX_TRACE_STORE64(&gfx_trace.shown_at[next % GFX_TRACE_RING], ns);
+	GFX_TRACE_STORE64(&gfx_trace.shown_ns, ns);
+	GFX_TRACE_STORE32(&gfx_trace.vblank, vblank);
+	GFX_SHOWN_SET(&gfx_trace.shown, next);
 }
 /*
  * GPU time per scene-effects pass (sun maps, linz/zmip, ao, blur, temporal, gi,

@@ -258,8 +258,10 @@ static void gi_frame(uint32_t mgr, const GfxWorldInst *env)
 		return;
 	}
 	/* -1: wanted but not running (no zone yet). The back end counts. */
-	if (gfx_tracing && isnan(gfx_trace.scene.gi_cold))
-		gfx_trace.scene.gi_cold = gfx_trace.scene.gi_young = -1.0f;
+	if (GFX_TRACE_LOAD32(&gfx_tracing)) {
+		gfx_trace_f32_set_if_nan(&gfx_trace.scene.gi_cold, -1.0f);
+		gfx_trace_f32_set_if_nan(&gfx_trace.scene.gi_young, -1.0f);
+	}
 	if (g_gi.frame != g_frame_no) {
 		g_gi.frame = g_frame_no;
 		gi_lamps(mgr);

@@ -311,15 +311,20 @@ static void header(FILE *f)
 		env_or("FFXI_D3D_WORKER", "-"), env_or("FFXI_GFX", "-"));
 	fputs("# flags: U uncapped, M menus at 30, P unpaced, A addon's divisor, B background, W in world, L limiter waited, R limiter restarted\n",
 	      f);
+	const char *scaler = GFX_TRACE_LOAD_PTR(&gfx_trace.scaler);
+
 	fprintf(f, "# gpu: %s; world %ux%u, output %ux%u; pass timing %s\n",
 		gfx_trace.gpu_name[0] ? gfx_trace.gpu_name : "?",
-		gfx_trace.world_w, gfx_trace.world_h, gfx_trace.out_w,
-		gfx_trace.out_h,
+		GFX_TRACE_LOAD32(&gfx_trace.world_w),
+		GFX_TRACE_LOAD32(&gfx_trace.world_h),
+		GFX_TRACE_LOAD32(&gfx_trace.out_w),
+		GFX_TRACE_LOAD32(&gfx_trace.out_h),
 		g_gpu_asked ? "on (its first second untimed)" : "off");
-	if (gfx_trace.scaler)
+	if (scaler)
 		fprintf(f,
 			"# world drawn at %ux%u, then %s (later changes: the log's \"the world drawn at\" lines)\n",
-			gfx_trace.drawn_w, gfx_trace.drawn_h, gfx_trace.scaler);
+			GFX_TRACE_LOAD32(&gfx_trace.drawn_w),
+			GFX_TRACE_LOAD32(&gfx_trace.drawn_h), scaler);
 	if (gfx_dump_every)
 		fprintf(f,
 			"# frame dump: one frame in %d; written and dropped at the end\n",
@@ -355,6 +360,34 @@ static void reset_summary(void)
 	g_vblank0 = 0;
 	g_vblank0_ns = g_shown_ns = 0;
 	memset(g_held, 0, sizeof(g_held));
+}
+
+/* Snapshots cross-thread gfx_trace counters with acquire ordering on shown. */
+static void trace_snapshot(struct gfx_trace *out)
+{
+	uint32_t shown = GFX_SHOWN_GET(&gfx_trace.shown);
+
+	memset(out, 0, sizeof(*out));
+	out->gpu_wait_ns = GFX_TRACE_LOAD64(&gfx_trace.gpu_wait_ns);
+	out->acquire_ns = GFX_TRACE_LOAD64(&gfx_trace.acquire_ns);
+	out->presented = GFX_TRACE_LOAD32(&gfx_trace.presented);
+	out->present_ns = GFX_TRACE_LOAD64(&gfx_trace.present_ns);
+	out->queue_ns = GFX_TRACE_LOAD64(&gfx_trace.queue_ns);
+	out->shown = shown;
+	out->vblank = GFX_TRACE_LOAD32(&gfx_trace.vblank);
+	out->shown_ns = GFX_TRACE_LOAD64(&gfx_trace.shown_ns);
+	for (uint32_t i = 0; i < GFX_TRACE_RING; ++i)
+		out->shown_at[i] = GFX_TRACE_LOAD64(&gfx_trace.shown_at[i]);
+	out->tex_made = gfx_trace.tex_made;
+	out->tex_ns = gfx_trace.tex_ns;
+	out->draws = GFX_TRACE_LOAD32(&gfx_trace.draws);
+	out->passes = GFX_TRACE_LOAD32(&gfx_trace.passes);
+	out->splits = GFX_TRACE_LOAD32(&gfx_trace.splits);
+	out->cmdbufs = GFX_TRACE_LOAD32(&gfx_trace.cmdbufs);
+	out->blits = GFX_TRACE_LOAD32(&gfx_trace.blits);
+	out->syncs = GFX_TRACE_LOAD32(&gfx_trace.syncs);
+	out->up_bytes = GFX_TRACE_LOAD64(&gfx_trace.up_bytes);
+	out->serial = GFX_TRACE_LOAD32(&gfx_trace.serial);
 }
 
 int frametrace_start(unsigned int seconds, int gpu)
@@ -406,7 +439,7 @@ int frametrace_start(unsigned int seconds, int gpu)
 	g_end = g_start + (uint64_t)seconds * 1000000000ull;
 	g_last = 0;
 	memset(&g_cur, 0, sizeof(g_cur));
-	g_prev = gfx_trace;
+	trace_snapshot(&g_prev);
 	g_reads = k32_reads;
 	memset(&g_cpu, 0, sizeof(g_cpu));
 	g_gpu_lost = 0;
@@ -418,10 +451,10 @@ int frametrace_start(unsigned int seconds, int gpu)
 			g_gpu_seq = q;
 	}
 	for (size_t i = 0; i < sizeof(gfx_trace.scene) / sizeof(float); ++i)
-		((float *)&gfx_trace.scene)[i] = NAN;
-	gfx_trace.scope = cpu_scope;
+		gfx_trace_f32_set(&((float *)&gfx_trace.scene)[i], NAN);
+	GFX_TRACE_STORE_PTR(&gfx_trace.scope, cpu_scope);
 	thunk_scope = shim_scope;
-	gfx_tracing = 1;
+	GFX_SHOWN_SET(&gfx_tracing, 1);
 	rt_log("[frametrace] tracing %u s to %s%s\n", seconds, g_path,
 	       gpu ? ", the GPU's passes timed" : "");
 	return 1;
@@ -541,7 +574,7 @@ static void part_summary(void)
 			g_nkept,
 			!g_npass ?
 				"GPU passes not timed" :
-			gfx_trace.pass_timed ?
+			GFX_TRACE_LOAD32(&gfx_trace.pass_timed) ?
 				"GPU passes timed" :
 				"GPU passes asked for, but this GPU has no timestamps",
 			"part", "mean", "p50", "p99", "max", "share");
@@ -715,9 +748,9 @@ void frametrace_stop(void)
 {
 	if (!g_f)
 		return;
-	gfx_tracing = 0;
+	GFX_SHOWN_SET(&gfx_tracing, 0);
 	thunk_scope = NULL;
-	gfx_trace.scope = NULL;
+	GFX_TRACE_STORE_PTR(&gfx_trace.scope, NULL);
 	if (g_gpu_turned_on)
 		gfx_pass_timing(0);
 	g_gpu_turned_on = 0;
@@ -877,13 +910,14 @@ static void scene_columns(void)
 	const size_t n = sizeof(gfx_trace.scene) / sizeof(float);
 
 	for (size_t i = 0; i < n; ++i) {
-		if (isnan(v[i]))
+		float val = gfx_trace_f32_take(&v[i]);
+
+		if (isnan(val))
 			fputs(",", g_f);
 		else if (&v[i] == &gfx_trace.scene.sh_redraw)
-			fprintf(g_f, ",%u", (unsigned int)v[i]);
+			fprintf(g_f, ",%u", (unsigned int)val);
 		else
-			fprintf(g_f, ",%.4g", v[i]);
-		v[i] = NAN;
+			fprintf(g_f, ",%.4g", val);
 	}
 }
 
@@ -1058,8 +1092,10 @@ void frametrace_presented(void)
 
 	cpu_charge(cpu_now);
 	uint64_t waited = g_cur.wait_ns + g_cur.idle_ns;
-	struct gfx_trace t = gfx_trace;
+	struct gfx_trace t;
 	float pos[3], cam[6];
+
+	trace_snapshot(&t);
 
 	frame_motion(pos, cam);
 	struct kept k;
