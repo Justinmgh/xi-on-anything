@@ -1362,13 +1362,14 @@ static int
 typedef struct FocusWeather {
 	float p[3];
 	int has_p, set_weather, weather;
+	uint32_t zone;
 } FocusWeather;
 static void focus_weather_set(const void *data)
 {
 	const FocusWeather *f = (const FocusWeather *)data;
 	gfx_set_focus(f->has_p ? f->p : NULL);
 #if !defined(FFXI_WII)
-	d3d8_grass_focus(f->has_p ? f->p : NULL);
+	d3d8_grass_focus(f->has_p ? f->p : NULL, f->zone);
 #endif
 	if (f->set_weather)
 		gfx_set_weather(f->weather);
@@ -1383,6 +1384,12 @@ static void shadow_focus(void)
 	float *p = f.p;
 	f.has_p = e && xi_game_rd(e + 4, p, 3 * sizeof *p) && isfinite(p[0]) &&
 		  isfinite(p[1]) && isfinite(p[2]);
+	/* party member 0's Zone: the player's zone */
+	uint32_t m = xi_game_party_member(0);
+	uint16_t zone = 0;
+
+	if (m && xi_game_rd(m + 0x32, &zone, sizeof(zone)))
+		f.zone = zone;
 	/*
 	 * The weather, from the newer of the zone-in (0x00A, +0x68) and the
 	 * weather change (0x057, +0x08). The addon host keeps these packets.

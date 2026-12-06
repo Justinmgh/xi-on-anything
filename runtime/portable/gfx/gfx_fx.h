@@ -43,7 +43,7 @@ typedef struct GfxFxSettings {
 		scene_ao_q, scene_ao_radius, scene_ao_chars, scene_ao_debug,
 		upscale, upscale_scale, upscale_sharpen, grass, grass_radius,
 		grass_density, grass_height, grass_width, grass_slope,
-		grass_wind;
+		grass_wind, grass_mog_garden;
 	float scene_shadow_low, scene_shadow_tilt, sky_chase, scene_veil;
 	float layers;
 	float scene_shadow_cascades, scene_ao_res, scene_gi_rate;

@@ -28,6 +28,7 @@ static struct {
 	GfxTex *blade;
 	float focus[3];
 	int has_focus;
+	uint32_t zone;
 	int fresh; /* reset for this zone change already */
 	int place_focus; /* has_focus at the last reset */
 	struct grass_vtx *sway;
@@ -36,8 +37,9 @@ static struct {
 } g_grass;
 
 /* d3d8.h: from the render queue, in order with the draws */
-void d3d8_grass_focus(const float *pos)
+void d3d8_grass_focus(const float *pos, uint32_t zone)
 {
+	g_grass.zone = zone;
 	g_grass.has_focus = pos != NULL;
 	if (pos)
 		memcpy(g_grass.focus, pos, sizeof(g_grass.focus));
@@ -240,7 +242,10 @@ static int grass_visible(const float *vp, const float *lo, const float *hi)
 /* The world's scene is done: grow and draw the grass into it. */
 static void grass_flush(void)
 {
-	int on = gfx_fx_get("grass") != 0.0f;
+	enum { MOG_GARDEN = 280 };
+	int on = gfx_fx_get("grass") != 0.0f &&
+		 (g_grass.zone != MOG_GARDEN ||
+		  gfx_fx_get("grass_mog_garden") != 0.0f);
 
 	if (on != g_grass.on) {
 		if (!on)

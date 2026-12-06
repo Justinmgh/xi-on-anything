@@ -1534,6 +1534,15 @@ static const Row WATER_ROWS[] = {
 	  0,
 	  0.5f,
 	  "How far the wind bends the grass. Still at the left." },
+	{ "Mog Garden",
+	  "grass_mog_garden",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Grass in your Mog Garden too." },
 };
 
 #endif
