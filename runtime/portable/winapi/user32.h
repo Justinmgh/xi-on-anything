@@ -67,6 +67,11 @@ extern void (*user32_background_hook)(void);
 /* Set by Config > Modern: a key (SDL scancode) before anyone else sees it; 1 keeps it from the overlay,
  * DirectInput and the game (Escape cancelling Gamepad's stick recording, not closing the page). */
 extern int (*user32_key_filter)(int scancode, int down);
+/*
+ * Set by Config > Modern: an SDL_Event* after the ImGui overlay, before addon
+ * binds, DirectInput and window messages; 1 consumes it.
+ */
+extern int (*user32_game_event_hook)(const void *sdl_event);
 /* Set by the addon host: runs once when the player quits (the window closing), before the process
  * ends. */
 extern void (*user32_quit_hook)(void);

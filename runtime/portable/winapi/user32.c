@@ -826,6 +826,7 @@ static uint16_t scan_of_vk(uint32_t vk)
 
 int (*user32_event_hook)(const void *sdl_event, int window_w, int window_h);
 int (*user32_key_filter)(int scancode, int down);
+int (*user32_game_event_hook)(const void *sdl_event);
 void (*user32_background_hook)(void);
 void (*user32_pump_hook)(void);
 int (*user32_overlay_pointer)(void);
@@ -993,8 +994,7 @@ static void pump(int force)
 		    user32_key_filter((int)e.key.scancode,
 				      e.type == SDL_EVENT_KEY_DOWN))
 			continue;
-		if (user32_event_hook && e.type != SDL_EVENT_KEY_UP &&
-		    e.type != SDL_EVENT_MOUSE_BUTTON_UP &&
+		if (user32_event_hook && e.type != SDL_EVENT_MOUSE_BUTTON_UP &&
 		    e.type != SDL_EVENT_MOUSE_MOTION) {
 			int ww = 0, wh = 0;
 			SDL_Window *sw = SDL_GetWindowFromEvent(&e);
@@ -1033,6 +1033,9 @@ static void pump(int force)
 			continue;
 		}
 		cmd_as_ctrl(&e);
+		if (!user32_event_hook && user32_game_event_hook &&
+		    user32_game_event_hook(&e))
+			continue;
 		input_sdl_event(&e); /* DirectInput's view of the same events */
 		Wnd *w = NULL;
 		switch (e.type) {

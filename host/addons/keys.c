@@ -421,6 +421,12 @@ static int hook(const void *ev, int ww, int wh)
 		int down = e->type == SDL_EVENT_KEY_DOWN;
 		uint8_t dik = input_dik(e->key.scancode);
 		int taken = xi_gui_key((uint32_t)e->key.scancode, down, dik);
+		int game_taken = 0;
+
+		if ((!down || !taken) && user32_game_event_hook)
+			game_taken = user32_game_event_hook(e);
+		if (game_taken)
+			taken = 1;
 		if (dik) {
 			if (!e->key.repeat)
 				g_down[dik] = (uint8_t)down;
@@ -444,13 +450,18 @@ static int hook(const void *ev, int ww, int wh)
 			if (k.blocked || k.handled)
 				taken = 1;
 		}
-		return down && taken;
+		return (down && taken) || (!down && game_taken);
 	}
 	case SDL_EVENT_TEXT_INPUT:
-		return xi_gui_text(e->text.text);
+		if (xi_gui_text(e->text.text))
+			return 1;
+		return user32_game_event_hook ? user32_game_event_hook(e) : 0;
 	case SDL_EVENT_WINDOW_FOCUS_GAINED:
 	case SDL_EVENT_WINDOW_FOCUS_LOST:
 		xi_gui_focus(e->type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+		if (e->type == SDL_EVENT_WINDOW_FOCUS_LOST &&
+		    user32_game_event_hook)
+			user32_game_event_hook(e);
 		return 0;
 	case SDL_EVENT_WINDOW_MOUSE_LEAVE:
 		xi_gui_mouse_leave();
