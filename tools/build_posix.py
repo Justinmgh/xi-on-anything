@@ -72,12 +72,16 @@ CFLAGS = ['-O2', '-std=c11', '-g', '-DRT_GUEST_WINDOW', '-fno-strict-aliasing', 
           '-I', 'generated', '-I', 'third_party/stb']
 if sys.platform != 'darwin':
     CFLAGS.append('-D_GNU_SOURCE')  # glibc hides POSIX (strdup, getaddrinfo, sigaction) under -std=c11
+    # Keep frame pointers so FFXI_SAMPLE can unwind stacks on Linux.
+    CFLAGS.append('-fno-omit-frame-pointer')
 CFLAGS += shlex.split(os.environ.get('XI_CFLAGS', ''))  # e.g. -DRT_WATERMARK
 CFLAGS += thirdparty.PIE
 PIE_LINK = ['-pie'] if thirdparty.PIE else []  # host64 above 4 GB (thirdparty.PIE)
 # the generated C: every label and local is emitted whether used or not
 GEN_WARNINGS = ['-Wno-unused-label', '-Wno-unused-variable', '-Wno-unused-but-set-variable', '-Wno-unused-function',
                 '-Wno-parentheses-equality', '-Wno-unreachable-code']
+# POSIX sampling profiler (desktop Linux and macOS only).
+SAMPLER_SOURCES = ['runtime/portable/sampler_posix.c']
 # the graphics back end: Metal on macOS (R3.2), Vulkan elsewhere.
 # XI_GFX=vulkan on macOS builds build/host64-vk with Vulkan (MoltenVK or
 # KosmicKrisp), beside the Metal build.
@@ -366,9 +370,13 @@ def kit(out):
     sdl_cflags, sdl_libs = sdl()
     tls_cflags, tls_libs = tls()
     addon_cflags, addon_libs = addons()
-    every = PORTABLE + HOST_SOURCES + ADDON_SOURCES
-    device = [s for s in every if not s.startswith('generated/') and names_build(s)]
-    objs = compile_stale([s for s in every if s not in device], 'build/kit-obj', sdl_cflags + tls_cflags + addon_cflags)
+    every = PORTABLE + HOST_SOURCES + ADDON_SOURCES + SAMPLER_SOURCES
+    device = [
+        s for s in every if not s.startswith('generated/') and names_build(s)
+    ]
+    objs = compile_stale(
+        [s for s in every if s not in device], 'build/kit-obj',
+        sdl_cflags + tls_cflags + addon_cflags)
     lib = os.path.join(out, 'lib', 'libxi.a')
     if os.path.exists(lib):
         os.remove(lib)
@@ -399,8 +407,9 @@ def kit(out):
         'runtime': runtime,
         'cc': ' '.join(CC),
         'libs': libs,
-        'system': ['-lpthread', '-ldl', '-lm'],
+        'system': ['-lpthread', '-ldl', '-lm', '-lrt'],
         'device_sources': device,
+        'sampler': True,
         'pie': bool(thirdparty.PIE),  # its archives position-independent: host64 --kit links -pie
     }
     with open(os.path.join(out, 'kit.json'), 'w') as f:
@@ -425,7 +434,10 @@ def host64_kit(game, kitdir):
     objs += compile_stale(generated('ffxi'), 'build/ffxi64', ['-I', 'generated/ffxi'])
     # the headers: SDL3's public ones are the same on every platform (third_party/sdl3/include)
     addon_cflags, _ = addons(make=False)
-    inc = ['-I', 'third_party/sdl3/include'] + thirdparty.flags('mbedtls') + addon_cflags
+    inc = (['-I', 'third_party/sdl3/include'] + thirdparty.flags('mbedtls') +
+           addon_cflags)
+    if k.get('sampler'):
+        inc.append('-DXI_SAMPLER_POSIX')
     # and host/kit_mem.c: compiler_rt's memcpy, memcmp and the rest local to host64, so its libraries use
     # glibc's. In the same call: the folder's .flags records one set, and another would rebuild them all
     objs += compile_stale(k['device_sources'] + ['host/kit_mem.c'], 'build/obj/host64-kit', inc)
@@ -450,13 +462,16 @@ def host64(game):
     objs += compile_stale(generated('ffxi'), 'build/ffxi64', ['-I', 'generated/ffxi'])
     addon_cflags, addon_libs = addons()
     objdir = 'build/obj/host64-vk' if VK_ON_MAC else 'build/obj/host64'
-    objs += compile_stale(PORTABLE + HOST_SOURCES + ADDON_SOURCES, objdir,
-                          sdl_cflags + tls_cflags + addon_cflags +
-                          GFX_CFLAGS)
+    objs += compile_stale(
+        PORTABLE + HOST_SOURCES + ADDON_SOURCES + SAMPLER_SOURCES, objdir,
+        sdl_cflags + tls_cflags + addon_cflags + GFX_CFLAGS +
+        ['-DXI_SAMPLER_POSIX'])
     # -export_dynamic: addons' ffi.C finds D3DX and Win32 (host/addons/d3d_ffi.c, win32_ffi.c) with
     # dlsym(RTLD_DEFAULT), so their symbols stay in the executable's export table
     export = ['-Wl,-export_dynamic'] if sys.platform == 'darwin' else ['-rdynamic']
     libs = sdl_libs + tls_libs + addon_libs + GFX_LIBS + ['-lm', '-lpthread']
+    if sys.platform != 'darwin':
+        libs.append('-lrt')
     if sys.platform == 'darwin':  # Apple's linker warns of a library twice
         libs = [f for i, f in enumerate(libs)
                 if not f.startswith('-l') or f not in libs[:i]]
