@@ -331,6 +331,16 @@ static void test_lighting(void)
 	readback();
 	CHECK(near(px(16, 16), 0xFFBFBFBFu, 2), "lighting specular edge: %08x",
 	      px(16, 16));
+	/* specular with Power == 0 and ndh > 0: (N.H)^0 == 1 -> +0.125 */
+	gfx_clear(0, NULL, 3, 0xFF000000u, 1.0f, 0, VP);
+	d.u.mat_s[0] = d.u.mat_s[1] = d.u.mat_s[2] = 0.125f;
+	d.u.light[0].dir[2] = -1;
+	d.data[0] = vert;
+	d.size[0] = sizeof(vert);
+	gfx_draw(&d);
+	readback();
+	CHECK(near(px(16, 16), 0xFFDFDFDFu, 2),
+	      "lighting specular power 0: %08x", px(16, 16));
 }
 
 /* A point light just before the middle of a large quad: lit per pixel (light 2) its pool shows in

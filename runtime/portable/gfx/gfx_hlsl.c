@@ -373,10 +373,8 @@ static void emit_lighting(Sb *b, const GfxVsKey *k, int pixel, int which)
 				  "        ndh = max(dot(N, hv / hl), 0.0);\n"
 				  "      }\n"
 				  "      float sp = 0.0;\n"
-				  "      if (u.params.x > 0.0) {\n"
-				  "        if (ndh > 0.0) {\n"
-				  "          sp = pow(ndh, u.params.x);\n"
-				  "        }\n"
+				  "      if (ndh > 0.0) {\n"
+				  "        sp = pow(ndh, u.params.x);\n"
 				  "      }\n"
 				  "      spc += L.specular.rgb * (sp * a);\n"
 				  "    }\n");
