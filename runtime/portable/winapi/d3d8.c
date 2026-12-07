@@ -909,6 +909,62 @@ static void buffer_changed(uint32_t iface, int released)
 		g_buffer_watch[i](iface, released);
 }
 
+static void (*g_world_flush)(void);
+
+/*
+ * Scene batches and accumulated shadow items hold D3D8 texture and buffer
+ * handles until Present finishes. Defer their destruction until after
+ * gfx_present() when the scene renderer runs on this thread.
+ */
+static GfxTex **g_retire_tex;
+static uint32_t g_nretire_tex, g_capretire_tex;
+static GfxBuf **g_retire_buf;
+static uint32_t g_nretire_buf, g_capretire_buf;
+
+static void d3d8_retire_tex(GfxTex *t)
+{
+	if (!t)
+		return;
+	if (g_nretire_tex == g_capretire_tex) {
+		uint32_t cap = g_capretire_tex ? g_capretire_tex * 2u : 64u;
+		GfxTex **nt = (GfxTex **)realloc(g_retire_tex,
+						 (size_t)cap * sizeof(*nt));
+
+		if (!nt)
+			return;
+		g_retire_tex = nt;
+		g_capretire_tex = cap;
+	}
+	g_retire_tex[g_nretire_tex++] = t;
+}
+
+static void d3d8_retire_buf(GfxBuf *b)
+{
+	if (!b)
+		return;
+	if (g_nretire_buf == g_capretire_buf) {
+		uint32_t cap = g_capretire_buf ? g_capretire_buf * 2u : 64u;
+		GfxBuf **nb = (GfxBuf **)realloc(g_retire_buf,
+						 (size_t)cap * sizeof(*nb));
+
+		if (!nb)
+			return;
+		g_retire_buf = nb;
+		g_capretire_buf = cap;
+	}
+	g_retire_buf[g_nretire_buf++] = b;
+}
+
+static void d3d8_retire_drain(void)
+{
+	for (uint32_t i = 0; i < g_nretire_tex; ++i)
+		gfx_tex_destroy(g_retire_tex[i]);
+	g_nretire_tex = 0;
+	for (uint32_t i = 0; i < g_nretire_buf; ++i)
+		gfx_buf_destroy(g_retire_buf[i]);
+	g_nretire_buf = 0;
+}
+
 static void obj_destroy(Obj *o)
 {
 	g_ws.destroys++;
@@ -930,8 +986,13 @@ static void obj_destroy(Obj *o)
 	}
 	free(o->subs);
 	scene_forget(o->gpu);
-	gfx_tex_destroy(o->gpu);
-	gfx_buf_destroy(o->gbuf);
+	if (g_world_flush && !g_w.threaded) {
+		d3d8_retire_tex(o->gpu);
+		d3d8_retire_buf(o->gbuf);
+	} else {
+		gfx_tex_destroy(o->gpu);
+		gfx_buf_destroy(o->gbuf);
+	}
 	if (o->mem)
 		gheap_free(o->mem);
 	if (o->fmem)
@@ -3427,7 +3488,6 @@ void d3d8_set_present_hook(void (*fn)(void))
 
 /* the scene renderer (host/scene.c): its batch goes out before anything that comes after it draws, clears,
  * changes the targets, copies from them or shows them */
-static void (*g_world_flush)(void);
 void d3d8_set_world_flush(void (*fn)(void))
 {
 	g_world_flush = fn;
@@ -3829,6 +3889,7 @@ static void IDirect3DDevice8_Present(Guest *g)
 	z3_census_frame();
 #endif
 	gfx_present(bb ? bb->gpu : NULL);
+	d3d8_retire_drain();
 	targets_invalidate();
 	if (g_after_present) {
 		g_after_present();
