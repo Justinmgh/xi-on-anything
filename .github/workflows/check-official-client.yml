@@ -1,0 +1,65 @@
+name: Check official FFXI client
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download official client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force downloads | Out-Null
+          foreach ($i in 1..5) {
+            $ext = if ($i -eq 1) { 'exe' } else { 'rar' }
+            $name = "FFXIFullSetup_US.part$i.$ext"
+            curl.exe --fail --location --retry 3 "https://gdl.square-enix.com/ffxi/download/us/$name" -o "downloads/$name"
+            if ($LASTEXITCODE -ne 0) { throw "Download failed: $name" }
+          }
+      - name: Extract installer
+        shell: pwsh
+        run: |
+          $seven = "$env:ProgramFiles\7-Zip\7z.exe"
+          & $seven x downloads/FFXIFullSetup_US.part1.exe -oextracted -y
+          if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }
+          Get-ChildItem extracted -Recurse -File | Where-Object { $_.Extension -in '.msi','.cab' } | Select-Object FullName,Length
+      - name: Extract MSI packages
+        shell: pwsh
+        run: |
+          $root = Join-Path $PWD 'admin-install'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          $i = 0
+          foreach ($msi in (Get-ChildItem extracted -Recurse -Filter *.msi)) {
+            $i++
+            $target = Join-Path $root "package-$i"
+            $p = Start-Process msiexec.exe -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$target`" /l*v `"$root\msi-$i.log`"" -Wait -PassThru
+            Write-Host "MSI $($msi.Name): exit $($p.ExitCode)"
+          }
+      - name: Compare DLL hashes
+        shell: pwsh
+        run: |
+          $meta = Get-Content recomp/meta/builds.json -Raw | ConvertFrom-Json
+          $results = @()
+          foreach ($name in @('FFXiMain.dll','FFXi.dll')) {
+            foreach ($file in (Get-ChildItem extracted,admin-install -Recurse -File -Filter $name)) {
+              $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              $matches = @($meta.builds.PSObject.Properties | Where-Object { $_.Value.$name.sha256 -eq $hash } | ForEach-Object Name)
+              $results += [pscustomobject]@{ file=$name; sha256=$hash; supported_builds=$matches }
+            }
+          }
+          $results | ConvertTo-Json -Depth 5 | Set-Content client-check.json
+          $results | Format-List
+          $main = @($results | Where-Object file -eq 'FFXiMain.dll')
+          $other = @($results | Where-Object file -eq 'FFXi.dll')
+          $common = @($main | ForEach-Object supported_builds | Where-Object { $_ -in @($other | ForEach-Object supported_builds) })
+          if ($common.Count -eq 0) { throw 'No matching supported DLL pair found. Client may require an update.' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: client-check-report
+          path: client-check.json
+          if-no-files-found: warn
