@@ -1,0 +1,78 @@
+name: Update FFXI client with Kuluu
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  update:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download and verify Kuluu release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = gh api repos/jondwillis/kuluu-ffxi/releases/latest | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve Kuluu release' }
+          $assets = @($release.assets | Where-Object name -like 'kuluu-*-x86_64-windows.zip')
+          if ($assets.Count -ne 1) { throw "Expected one Windows x64 release asset; found $($assets.Count)" }
+          $asset = $assets[0]
+          $dir = Join-Path $env:RUNNER_TEMP 'kuluu'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          gh release download $release.tag_name --repo jondwillis/kuluu-ffxi --pattern $asset.name --pattern SHA256SUMS --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          $archive = Join-Path $dir $asset.name
+          $lines = @(Get-Content (Join-Path $dir 'SHA256SUMS') | Where-Object { $_ -match ('^[a-fA-F0-9]{64}\s+\*?' + [regex]::Escape($asset.name) + '$') })
+          if ($lines.Count -ne 1) { throw 'Missing unique release checksum' }
+          $expected = ($lines[0] -split '\s+')[0]
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Release checksum mismatch' }
+          Expand-Archive $archive -DestinationPath $dir
+          $exe = Join-Path $dir 'kuluu.exe'
+          if (!(Test-Path $exe)) { throw 'Missing kuluu.exe' }
+          "KULUU_EXE=$exe" >> $env:GITHUB_ENV
+          "KULUU_RELEASE=$($release.tag_name)" >> $env:GITHUB_ENV
+          Write-Host "Verified Kuluu release $($release.tag_name)"
+      - name: Verify CLI and update official client
+        shell: pwsh
+        run: |
+          $helpText = & $env:KULUU_EXE install get --help | Out-String
+          if ($LASTEXITCODE -ne 0) { throw 'CLI unavailable' }
+          Write-Host $helpText
+          foreach ($flag in @('--yes','--name','--region','--no-use')) {
+            if (!$helpText.Contains($flag)) { throw "Release lacks $flag" }
+          }
+          & $env:KULUU_EXE install get --yes --name retail --region us --no-use
+          if ($LASTEXITCODE -ne 0) { throw 'Kuluu download/update failed' }
+          $root = (& $env:KULUU_EXE install path retail | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $root -PathType Container)) { throw 'Cannot resolve install root' }
+          "FFXI_ROOT=$root" >> $env:GITHUB_ENV
+          & $env:KULUU_EXE install list
+      - name: Verify DLL pair against recompiler metadata
+        shell: pwsh
+        run: |
+          $meta = Get-Content recomp/meta/builds.json -Raw | ConvertFrom-Json
+          $hashes = @{}
+          foreach ($name in @('FFXiMain.dll','FFXi.dll')) {
+            $file = Join-Path $env:FFXI_ROOT $name
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $name in install root" }
+            $hashes[$name] = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $matches = @($meta.builds.PSObject.Properties | Where-Object {
+            $_.Value.'FFXiMain.dll'.sha256 -eq $hashes['FFXiMain.dll'] -and
+            $_.Value.'FFXi.dll'.sha256 -eq $hashes['FFXi.dll']
+          } | ForEach-Object Name)
+          $report = [ordered]@{ kuluu_release=$env:KULUU_RELEASE; hashes=$hashes; supported_builds=$matches; compatible=($matches.Count -gt 0) }
+          $report | ConvertTo-Json -Depth 5 | Set-Content client-update-report.json
+          Get-Content client-update-report.json
+          if ($matches.Count -eq 0) { throw 'Updated retail client is not supported by this recompiler revision.' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: client-update-report
+          path: client-update-report.json
+          if-no-files-found: warn
