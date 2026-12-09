@@ -17,7 +17,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $release = gh api repos/jondwillis/kuluu-ffxi/releases/latest | ConvertFrom-Json
+          $release = gh api repos/jondwillis/kuluu-ffxi/releases/tags/v0.8.0 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve Kuluu release' }
           $assets = @($release.assets | Where-Object name -like 'kuluu-*-x86_64-windows.zip')
           if ($assets.Count -ne 1) { throw "Expected one Windows x64 release asset; found $($assets.Count)" }
@@ -37,21 +37,71 @@ jobs:
           "KULUU_EXE=$exe" >> $env:GITHUB_ENV
           "KULUU_RELEASE=$($release.tag_name)" >> $env:GITHUB_ENV
           Write-Host "Verified Kuluu release $($release.tag_name)"
+      - name: Download official client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force downloads | Out-Null
+          foreach ($i in 1..5) {
+            $ext = if ($i -eq 1) { 'exe' } else { 'rar' }
+            $name = "FFXIFullSetup_US.part$i.$ext"
+            curl.exe --fail --location --retry 3 "https://gdl.square-enix.com/ffxi/download/us/$name" -o "downloads/$name"
+            if ($LASTEXITCODE -ne 0) { throw "Download failed: $name" }
+          }
+      - name: Extract installer
+        shell: pwsh
+        run: |
+          $seven = "$env:ProgramFiles\7-Zip\7z.exe"
+          # Strip the SFX executable stub so 7-Zip sees a normal named RAR volume.
+          $src = Join-Path $PWD "downloads/FFXIFullSetup_US.part1.exe"
+          $dst = Join-Path $PWD "downloads/FFXIFullSetup_US.part1.rar"
+          $input = [IO.File]::OpenRead($src)
+          try {
+            $header = New-Object byte[] 1048576
+            $n = $input.Read($header, 0, $header.Length)
+            $magic = [byte[]](0x52,0x61,0x72,0x21,0x1a,0x07,0x01,0x00)
+            $offset = -1
+            for ($i=0; $i -le $n-$magic.Length; $i++) {
+              if ($header[$i] -ne $magic[0]) { continue }
+              $match = $true
+              for ($j=1; $j -lt $magic.Length; $j++) { if ($header[$i+$j] -ne $magic[$j]) { $match=$false; break } }
+              if ($match) { $offset=$i; break }
+            }
+            if ($offset -lt 0) { throw "RAR5 signature not found" }
+            Write-Host "RAR5 signature at offset $offset"
+            $input.Position = $offset
+            $output = [IO.File]::Create($dst)
+            try { $input.CopyTo($output) } finally { $output.Dispose() }
+          } finally { $input.Dispose() }
+          Remove-Item $src
+          & $seven x $dst -oextracted -y
+          if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }
+          Get-ChildItem extracted -Recurse -File | Where-Object { $_.Extension -in '.msi','.cab' } | Select-Object FullName,Length
+      - name: Extract MSI packages
+        shell: pwsh
+        run: |
+          $root = Join-Path $PWD 'admin-install'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          $i = 0
+          foreach ($msi in (Get-ChildItem extracted -Recurse -Filter *.msi)) {
+            $i++
+            $target = Join-Path $root "package-$i"
+            $p = Start-Process msiexec.exe -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$target`" /l*v `"$root\msi-$i.log`"" -Wait -PassThru
+            Write-Host "MSI $($msi.Name): exit $($p.ExitCode)"
+          }
       - name: Verify CLI and update official client
         shell: pwsh
         run: |
-          $helpText = & $env:KULUU_EXE install get --help | Out-String
-          if ($LASTEXITCODE -ne 0) { throw 'CLI unavailable' }
+          $helpText = & $env:KULUU_EXE install update --help | Out-String
+          if ($LASTEXITCODE -ne 0 -or !$helpText.Contains('--yes')) { throw 'Update CLI unavailable' }
           Write-Host $helpText
-          foreach ($flag in @('--yes','--name','--region','--no-use')) {
-            if (!$helpText.Contains($flag)) { throw "Release lacks $flag" }
-          }
-          & $env:KULUU_EXE install get --yes --name retail --region us --no-use
-          if ($LASTEXITCODE -ne 0) { throw 'Kuluu download/update failed' }
-          $root = (& $env:KULUU_EXE install path retail | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $root -PathType Container)) { throw 'Cannot resolve install root' }
+          $roots = @(Get-ChildItem admin-install -Recurse -File -Filter FFXiMain.dll | Where-Object { (Test-Path (Join-Path $_.DirectoryName 'FFXi.dll')) -and (Test-Path (Join-Path $_.DirectoryName 'ROM')) })
+          if ($roots.Count -ne 1) { throw "Expected one extracted game root, found $($roots.Count)" }
+          $root = $roots[0].DirectoryName
+          Remove-Item downloads,extracted -Recurse -Force
+          & $env:KULUU_EXE install update $root --yes --verify
+          if ($LASTEXITCODE -ne 0) { throw 'Kuluu update failed' }
           "FFXI_ROOT=$root" >> $env:GITHUB_ENV
-          & $env:KULUU_EXE install list
       - name: Verify DLL pair against recompiler metadata
         shell: pwsh
         run: |
