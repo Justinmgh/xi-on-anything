@@ -1,6 +1,15 @@
 name: Build XI on Anything iOS IPA
 on:
   workflow_dispatch:
+    inputs:
+      export_game_data:
+        description: Export encrypted updated FFXI game folder
+        type: boolean
+        default: true
+      build_ipa:
+        description: Also build the unsigned iOS IPA
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -8,7 +17,7 @@ jobs:
     env:
       IPA_ARCHIVE_PASSWORD: ${{ secrets.IPA_ARCHIVE_PASSWORD }}
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,7 +142,42 @@ jobs:
           name: client-update-report
           path: client-update-report.json
           if-no-files-found: warn
+      - name: Archive updated game files for iPad
+        if: inputs.export_game_data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $seven = "$env:ProgramFiles\7-Zip\7z.exe"
+          $root = Get-Item -LiteralPath $env:FFXI_ROOT
+          if ($root.Name -ne 'FINAL FANTASY XI') { throw 'Unexpected game folder name' }
+          foreach ($name in @('ROM','FFXiMain.dll','FFXi.dll')) {
+            if (!(Test-Path -LiteralPath (Join-Path $root.FullName $name))) { throw "Missing $name" }
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'ffxi-game-export'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $archive = Join-Path $out 'FFXI-updated-private.zip'
+          # Use a single standard ZIP64/AES archive, preserving the root directory.
+          # The optional viewer is not necessary for the standalone LSB client.
+          Push-Location $root.Parent.FullName
+          try {
+            & $seven a -tzip -mem=AES256 -mx=1 "-p$env:IPA_ARCHIVE_PASSWORD" $archive 'FINAL FANTASY XI'
+            if ($LASTEXITCODE -ne 0) { throw 'Game archive creation failed' }
+            & $seven t "-p$env:IPA_ARCHIVE_PASSWORD" $archive
+            if ($LASTEXITCODE -ne 0) { throw 'Game archive verification failed' }
+          } finally { Pop-Location }
+          Get-Item -LiteralPath $archive | Select-Object Name,Length
+          Get-FileHash -LiteralPath $archive -Algorithm SHA256 | Select-Object Hash
+      - name: Upload encrypted updated game files
+        if: inputs.export_game_data
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFXI-updated-game-data-encrypted
+          path: ${{ runner.temp }}/ffxi-game-export/FFXI-updated-private.zip
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
       - name: Encrypt verified build inputs
+        if: inputs.build_ipa
         shell: pwsh
         run: |
           $seven = "$env:ProgramFiles\7-Zip\7z.exe"
@@ -144,6 +188,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Encrypted archive creation failed' }
           } finally { Pop-Location }
       - uses: actions/upload-artifact@v4
+        if: inputs.build_ipa
         with:
           name: encrypted-ffxi-inputs
           path: ${{ runner.temp }}/ffxi-inputs.zip
@@ -152,6 +197,7 @@ jobs:
           compression-level: 0
 
   ios:
+    if: inputs.build_ipa
     needs: update
     runs-on: macos-15
     timeout-minutes: 180
