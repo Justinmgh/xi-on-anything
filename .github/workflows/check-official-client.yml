@@ -24,7 +24,29 @@ jobs:
         shell: pwsh
         run: |
           $seven = "$env:ProgramFiles\7-Zip\7z.exe"
-          & $seven x downloads/FFXIFullSetup_US.part1.exe -oextracted -y
+          # Strip the SFX executable stub so 7-Zip sees a normal named RAR volume.
+          $src = Join-Path $PWD "downloads/FFXIFullSetup_US.part1.exe"
+          $dst = Join-Path $PWD "downloads/FFXIFullSetup_US.part1.rar"
+          $input = [IO.File]::OpenRead($src)
+          try {
+            $header = New-Object byte[] 1048576
+            $n = $input.Read($header, 0, $header.Length)
+            $magic = [byte[]](0x52,0x61,0x72,0x21,0x1a,0x07,0x01,0x00)
+            $offset = -1
+            for ($i=0; $i -le $n-$magic.Length; $i++) {
+              if ($header[$i] -ne $magic[0]) { continue }
+              $match = $true
+              for ($j=1; $j -lt $magic.Length; $j++) { if ($header[$i+$j] -ne $magic[$j]) { $match=$false; break } }
+              if ($match) { $offset=$i; break }
+            }
+            if ($offset -lt 0) { throw "RAR5 signature not found" }
+            Write-Host "RAR5 signature at offset $offset"
+            $input.Position = $offset
+            $output = [IO.File]::Create($dst)
+            try { $input.CopyTo($output) } finally { $output.Dispose() }
+          } finally { $input.Dispose() }
+          Remove-Item $src
+          & $seven x $dst -oextracted -y
           if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }
           Get-ChildItem extracted -Recurse -File | Where-Object { $_.Extension -in '.msi','.cab' } | Select-Object FullName,Length
       - name: Extract MSI packages
@@ -51,7 +73,7 @@ jobs:
               $results += [pscustomobject]@{ file=$name; sha256=$hash; supported_builds=$matches }
             }
           }
-          $results | ConvertTo-Json -Depth 5 | Set-Content client-check.json
+          ConvertTo-Json -InputObject @($results) -Depth 5 | Set-Content client-check.json
           $results | Format-List
           $main = @($results | Where-Object file -eq 'FFXiMain.dll')
           $other = @($results | Where-Object file -eq 'FFXi.dll')
