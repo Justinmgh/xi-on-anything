@@ -2448,9 +2448,13 @@ static id<MTLSamplerState> sampler(const GfxSampler *k)
  * world). With bias 0, or on Metal without sampler bias (before macOS 26), this
  * is sampler().
  */
+/* Runtime availability alone cannot hide an API from older SDK headers. */
+#if (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000) || (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000)
 static Map g_bsamplers;
+#endif
 static id<MTLSamplerState> sampler_bias(const GfxSampler *k, float bias)
 {
+#if (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000) || (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000)
 	if (bias == 0.0f || k->mip == 0)
 		return sampler(k);
 	if (@available(macOS 26.0, iOS 26.0, *)) {
@@ -2489,6 +2493,9 @@ static id<MTLSamplerState> sampler_bias(const GfxSampler *k, float bias)
 		map_put(&g_bsamplers, &key, sizeof key, s);
 		return s;
 	}
+#else
+	(void)bias;
+#endif
 	return sampler(k);
 }
 
