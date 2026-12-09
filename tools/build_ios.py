@@ -681,7 +681,12 @@ def app(t, a):
         plistlib.dump(info, f, fmt=plistlib.FMT_BINARY)
     with open(os.path.join(bundle, 'PkgInfo'), 'w') as f:
         f.write('APPL????')
-    if t.sdk == 'iphonesimulator':
+    if a.unsigned:
+        # Device Mach-O for subsequent signing by a sideloading tool.
+        binary = os.path.join(bundle, APP_NAME)
+        if subprocess.run(['codesign', '-d', binary], capture_output=True).returncode == 0:
+            run(['codesign', '--remove-signature', binary])
+    elif t.sdk == 'iphonesimulator':
         run(['codesign', '--force', '--sign', '-', '--timestamp=none', bundle])
     else:
         a.profile = a.profile or find_profile(t.bundle_id)
@@ -770,6 +775,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('target', choices=['app', 'run', 'install', 'lib', 'kit', 'toolchain'])
     ap.add_argument('--sdk', choices=['iphonesimulator', 'iphoneos'], default='iphonesimulator')
+    ap.add_argument('--unsigned', action='store_true', help='package a device app without provisioning or signing')
     ap.add_argument('--sign-identity')
     ap.add_argument('--profile')
     ap.add_argument('--device', help='simulator name for run, iPhone name for install')
@@ -782,6 +788,8 @@ def main():
         a.sdk = 'iphonesimulator'
     if a.target == 'install':
         a.sdk = 'iphoneos'
+    if a.unsigned and (a.target != 'app' or a.sdk != 'iphoneos' or a.profile or a.sign_identity):
+        ap.error('--unsigned requires app --sdk iphoneos without signing options')
     t = Target(a.sdk, a.bundle_id)
     if a.target == 'lib':  # the game for the launcher's app (host's embed)
         print(host(t, embed=True)[0])
