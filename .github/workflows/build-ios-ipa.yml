@@ -1,0 +1,235 @@
+name: Build XI on Anything iOS IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  update:
+    env:
+      IPA_ARCHIVE_PASSWORD: ${{ secrets.IPA_ARCHIVE_PASSWORD }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require private artifact password
+        shell: pwsh
+        run: |
+          if (!$env:IPA_ARCHIVE_PASSWORD -or $env:IPA_ARCHIVE_PASSWORD.Length -lt 24) { throw 'Set repository secret IPA_ARCHIVE_PASSWORD to a strong random password of at least 24 characters.' }
+      - name: Download and verify Kuluu release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = gh api repos/jondwillis/kuluu-ffxi/releases/tags/v0.8.0 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve Kuluu release' }
+          $assets = @($release.assets | Where-Object name -like 'kuluu-*-x86_64-windows.zip')
+          if ($assets.Count -ne 1) { throw "Expected one Windows x64 release asset; found $($assets.Count)" }
+          $asset = $assets[0]
+          $dir = Join-Path $env:RUNNER_TEMP 'kuluu'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          gh release download $release.tag_name --repo jondwillis/kuluu-ffxi --pattern $asset.name --pattern SHA256SUMS --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          $archive = Join-Path $dir $asset.name
+          $lines = @(Get-Content (Join-Path $dir 'SHA256SUMS') | Where-Object { $_ -match ('^[a-fA-F0-9]{64}\s+\*?' + [regex]::Escape($asset.name) + '$') })
+          if ($lines.Count -ne 1) { throw 'Missing unique release checksum' }
+          $expected = ($lines[0] -split '\s+')[0]
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Release checksum mismatch' }
+          Expand-Archive $archive -DestinationPath $dir
+          $exe = Join-Path $dir 'kuluu.exe'
+          if (!(Test-Path $exe)) { throw 'Missing kuluu.exe' }
+          "KULUU_EXE=$exe" >> $env:GITHUB_ENV
+          "KULUU_RELEASE=$($release.tag_name)" >> $env:GITHUB_ENV
+          Write-Host "Verified Kuluu release $($release.tag_name)"
+      - name: Download official client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force downloads | Out-Null
+          foreach ($i in 1..5) {
+            $ext = if ($i -eq 1) { 'exe' } else { 'rar' }
+            $name = "FFXIFullSetup_US.part$i.$ext"
+            curl.exe --fail --location --retry 3 "https://gdl.square-enix.com/ffxi/download/us/$name" -o "downloads/$name"
+            if ($LASTEXITCODE -ne 0) { throw "Download failed: $name" }
+          }
+      - name: Extract installer
+        shell: pwsh
+        run: |
+          $seven = "$env:ProgramFiles\7-Zip\7z.exe"
+          # Strip the SFX executable stub so 7-Zip sees a normal named RAR volume.
+          $src = Join-Path $PWD "downloads/FFXIFullSetup_US.part1.exe"
+          $dst = Join-Path $PWD "downloads/FFXIFullSetup_US.part1.rar"
+          $input = [IO.File]::OpenRead($src)
+          try {
+            $header = New-Object byte[] 1048576
+            $n = $input.Read($header, 0, $header.Length)
+            $magic = [byte[]](0x52,0x61,0x72,0x21,0x1a,0x07,0x01,0x00)
+            $offset = -1
+            for ($i=0; $i -le $n-$magic.Length; $i++) {
+              if ($header[$i] -ne $magic[0]) { continue }
+              $match = $true
+              for ($j=1; $j -lt $magic.Length; $j++) { if ($header[$i+$j] -ne $magic[$j]) { $match=$false; break } }
+              if ($match) { $offset=$i; break }
+            }
+            if ($offset -lt 0) { throw "RAR5 signature not found" }
+            Write-Host "RAR5 signature at offset $offset"
+            $input.Position = $offset
+            $output = [IO.File]::Create($dst)
+            try { $input.CopyTo($output) } finally { $output.Dispose() }
+          } finally { $input.Dispose() }
+          Remove-Item $src
+          & $seven x $dst -oextracted -y
+          if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }
+          Get-ChildItem extracted -Recurse -File | Where-Object { $_.Extension -in '.msi','.cab' } | Select-Object FullName,Length
+      - name: Extract MSI packages
+        shell: pwsh
+        run: |
+          $root = Join-Path $PWD 'admin-install'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          $i = 0
+          foreach ($msi in (Get-ChildItem extracted -Recurse -Filter *.msi)) {
+            $i++
+            $target = Join-Path $root "package-$i"
+            $p = Start-Process msiexec.exe -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$target`" /l*v `"$root\msi-$i.log`"" -Wait -PassThru
+            Write-Host "MSI $($msi.Name): exit $($p.ExitCode)"
+            if ($p.ExitCode -notin @(0,3010)) { throw "MSI extraction failed: $($msi.Name)" }
+          }
+      - name: Verify CLI and update official client
+        shell: pwsh
+        run: |
+          $helpText = & $env:KULUU_EXE install update --help | Out-String
+          if ($LASTEXITCODE -ne 0 -or !$helpText.Contains('--yes')) { throw 'Update CLI unavailable' }
+          Write-Host $helpText
+          $roots = @(Get-ChildItem admin-install -Recurse -File -Filter FFXiMain.dll | Where-Object { (Test-Path (Join-Path $_.DirectoryName 'FFXi.dll')) -and (Test-Path (Join-Path $_.DirectoryName 'ROM')) })
+          if ($roots.Count -ne 1) { throw "Expected one extracted game root, found $($roots.Count)" }
+          $root = $roots[0].DirectoryName
+          Remove-Item downloads,extracted -Recurse -Force
+          & $env:KULUU_EXE install update $root --yes --verify
+          if ($LASTEXITCODE -ne 0) { throw 'Kuluu update failed' }
+          "FFXI_ROOT=$root" >> $env:GITHUB_ENV
+      - name: Verify DLL pair against recompiler metadata
+        shell: pwsh
+        run: |
+          $meta = Get-Content recomp/meta/builds.json -Raw | ConvertFrom-Json
+          $hashes = @{}
+          foreach ($name in @('FFXiMain.dll','FFXi.dll')) {
+            $file = Join-Path $env:FFXI_ROOT $name
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $name in install root" }
+            $hashes[$name] = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $matches = @($meta.builds.PSObject.Properties | Where-Object {
+            $_.Value.'FFXiMain.dll'.sha256 -eq $hashes['FFXiMain.dll'] -and
+            $_.Value.'FFXi.dll'.sha256 -eq $hashes['FFXi.dll']
+          } | ForEach-Object Name)
+          $report = [ordered]@{ kuluu_release=$env:KULUU_RELEASE; hashes=$hashes; supported_builds=$matches; compatible=($matches.Count -gt 0) }
+          $report | ConvertTo-Json -Depth 5 | Set-Content client-update-report.json
+          Get-Content client-update-report.json
+          if ($matches.Count -eq 0) { throw 'Updated retail client is not supported by this recompiler revision.' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: client-update-report
+          path: client-update-report.json
+          if-no-files-found: warn
+      - name: Encrypt verified build inputs
+        shell: pwsh
+        run: |
+          $seven = "$env:ProgramFiles\7-Zip\7z.exe"
+          $archive = Join-Path $env:RUNNER_TEMP 'ffxi-inputs.zip'
+          Push-Location $env:FFXI_ROOT
+          try {
+            & $seven a -tzip -mem=AES256 "-p$env:IPA_ARCHIVE_PASSWORD" $archive FFXiMain.dll FFXi.dll
+            if ($LASTEXITCODE -ne 0) { throw 'Encrypted archive creation failed' }
+          } finally { Pop-Location }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-ffxi-inputs
+          path: ${{ runner.temp }}/ffxi-inputs.zip
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+
+  ios:
+    needs: update
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: |
+          python -m pip install capstone pefile pyzipper
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          uname -m
+      - uses: actions/download-artifact@v4
+        with:
+          name: encrypted-ffxi-inputs
+          path: ${{ runner.temp }}/ffxi-transfer
+      - name: Decrypt verified client DLLs
+        env:
+          IPA_ARCHIVE_PASSWORD: ${{ secrets.IPA_ARCHIVE_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, pyzipper
+          temp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          root = temp / 'ffxi-build-inputs'
+          root.mkdir()
+          with pyzipper.AESZipFile(temp / 'ffxi-transfer' / 'ffxi-inputs.zip') as archive:
+              archive.setpassword(os.environ['IPA_ARCHIVE_PASSWORD'].encode('utf-8'))
+              expected = {'FFXiMain.dll', 'FFXi.dll'}
+              if set(archive.namelist()) != expected:
+                  raise SystemExit('Unexpected archive contents')
+              for name in sorted(expected):
+                  (root / name).write_bytes(archive.read(name))
+          PY
+      - name: Prepare and verify recompiler inputs
+        run: python tools/build_posix.py prepare --game "$RUNNER_TEMP/ffxi-build-inputs"
+      - name: Recompile and build arm64 iPhoneOS application
+        run: python tools/build_ios.py app --sdk iphoneos --unsigned --bundle-id com.justin.xionanything
+      - name: Validate and package unsigned IPA
+        run: |
+          set -euo pipefail
+          app="build/ios-iphoneos/XI on Anything.app"
+          exe="$app/XI on Anything"
+          test -x "$exe"
+          file "$exe"
+          xcrun lipo -verify_arch arm64 "$exe"
+          xcrun vtool -show-build "$exe" | tee "$RUNNER_TEMP/xi-platform.txt"
+          grep -Eq 'platform IOS[[:space:]]*$' "$RUNNER_TEMP/xi-platform.txt"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms:0' "$app/Info.plist" | grep -Fx iPhoneOS
+          test ! -e "$app/embedded.mobileprovision"
+          mkdir -p "$RUNNER_TEMP/xi-package/Payload"
+          ditto "$app" "$RUNNER_TEMP/xi-package/Payload/XI on Anything.app"
+          cd "$RUNNER_TEMP/xi-package"
+          /usr/bin/zip -qry "$RUNNER_TEMP/XI-on-Anything-unsigned.ipa" Payload
+          unzip -tq "$RUNNER_TEMP/XI-on-Anything-unsigned.ipa"
+      - name: Encrypt IPA for personal download
+        env:
+          IPA_ARCHIVE_PASSWORD: ${{ secrets.IPA_ARCHIVE_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, pyzipper
+          temp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          ipa = temp / 'XI-on-Anything-unsigned.ipa'
+          with pyzipper.AESZipFile(temp / 'XI-on-Anything-private.zip', 'w',
+                                  compression=pyzipper.ZIP_STORED,
+                                  encryption=pyzipper.WZ_AES) as archive:
+              archive.setpassword(os.environ['IPA_ARCHIVE_PASSWORD'].encode('utf-8'))
+              archive.setencryption(pyzipper.WZ_AES, nbits=256)
+              archive.write(ipa, ipa.name)
+          print(f'IPA size: {ipa.stat().st_size:,} bytes')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XI-on-Anything-unsigned-encrypted
+          path: ${{ runner.temp }}/XI-on-Anything-private.zip
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
