@@ -200,7 +200,7 @@ jobs:
           exe="$app/XI on Anything"
           test -x "$exe"
           file "$exe"
-          xcrun lipo -verify_arch arm64 "$exe"
+          xcrun lipo "$exe" -verify_arch arm64
           xcrun vtool -show-build "$exe" | tee "$RUNNER_TEMP/xi-platform.txt"
           grep -Eq 'platform IOS[[:space:]]*$' "$RUNNER_TEMP/xi-platform.txt"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms:0' "$app/Info.plist" | grep -Fx iPhoneOS
